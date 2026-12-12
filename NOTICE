@@ -1,0 +1,11 @@
+pi-moegirl
+==========
+
+面向 Pi coding agent (@earendil-works/pi-coding-agent) 的离线萌娘百科 / Bangumi ACG 角色、作品、声优与萌属性知识图谱扩展。
+
+致谢与上游数据来源
+------------------
+- 数据集与抽取管线参考：Zzzzzzyt/moegirl-dataset（MIT License，https://github.com/Zzzzzzyt/moegirl-dataset）。
+- 百科词条与分类体系来源：萌娘百科（https://zh.moegirl.org.cn/），原始词条内容遵循知识共享 署名-非商业性使用-相同方式共享 3.0 协议（CC BY-NC-SA 3.0）。
+- 角色条目映射与热度统计参考：Bangumi 番组计划公开归档（https://github.com/bangumi/Archive）。
+- 本扩展并非萌娘百科或 Bangumi 官方项目，仅将公开结构化索引编译为本地只读 SQLite 图谱用于离线检索与角色识别。

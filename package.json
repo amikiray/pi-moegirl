@@ -1,0 +1,43 @@
+{
+  "name": "pi-moegirl",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Offline 45,998-character Moegirlpedia & Bangumi ACG knowledge graph for the Pi coding agent: sub-millisecond Aho-Corasick entity recognition, silent insider lore grounding, moe-attribute intersection & CV/work graph search tool, and per-agent custom overlay.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "moegirl",
+    "bangumi",
+    "acg",
+    "anime",
+    "chat"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "files": [
+    "src",
+    "data/moegirl.db",
+    "scripts",
+    "test",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.js",
+    "build:db": "node scripts/build-moegirl-db.mjs",
+    "sync": "node scripts/build-moegirl-db.mjs --sync"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}
