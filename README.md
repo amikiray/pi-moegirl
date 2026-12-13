@@ -2,7 +2,7 @@
 
 面向 Pi coding agent 的离线**萌娘百科 × Bangumi 二次元知识图谱与零说教接梗扩展**：基于 [Zzzzzzyt/moegirl-dataset](https://github.com/Zzzzzzyt/moegirl-dataset) 编译出紧凑型 30 MB 本地只读 SQLite 图谱（**45,998 名角色、5,559 部作品、5,083 位声优、2,704 项萌属性**，融合 Bangumi 角色热度权重），使用 Node 原生 `node:sqlite` **零第三方运行时依赖**。
 
-与 `pi-poke-style`、`pi-memewiki`、Telegram（`pi-telegram`）及 OneBot v11 无缝协同：聊天顺口提到角色外号或番剧时在 `< 0.5ms` 内静默对齐设定（不张冠李戴、不背百科档案）；遇到实时版本更新或新角色公告时通过白名单 `fetch_acg_live` 工具在 `< 2s` 内直连中文官方源作答。
+与 `pi-poke-style`、`pi-memewiki`、Telegram（`pi-telegram`）、OneBot v11 及 Web Studio（`pi-poke-web` `[web|...]` 作用域）无缝协同：聊天顺口提到角色外号或番剧时在 `< 0.5ms` 内静默对齐设定（不张冠李戴、不背百科档案）；遇到实时版本更新或新角色公告时通过白名单 `fetch_acg_live` 工具在 `< 2s` 内直连中文官方源作答。
 
 ## 核心设计
 
@@ -45,6 +45,7 @@
 | `/moegirl on` / `/moegirl off` | 开启或关闭扩展 |
 | `/moegirl auto [on\|off]` | 单独开关请求前自动角色/作品识别注入（关闭后仍保留 `search_moegirl` 与 `fetch_acg_live` 工具） |
 | `/moegirl max [1-5]` | 查看或设置每轮自动注入的最大实体数（默认 `2`） |
+| `/moegirl scope [list\|set <k> <field=val>...\|clear [k\|all]]` | 按会话作用域（如 `web:alpha`、`web:group:*`、`onebot:group:*`）覆盖开关、`auto` 与 `max` |
 | `/moegirl search <关键词>` | 按角色、外号、作品、声优或萌属性检索图谱 |
 | `/moegirl attrs <属性1> <属性2> ...` | 按多萌属性交集检索角色（按 Bangumi 热度排序） |
 | `/moegirl cv <声优名>` | 查询声优及其代表配音角色 |
