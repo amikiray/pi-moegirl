@@ -4,10 +4,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  cloneMoegirlConfig,
   DEFAULT_MOEGIRL_CONFIG,
   loadMoegirlConfig,
+  loadMoegirlConfigSync,
+  normalizeMoegirlConfig,
+  resolveEffectiveMoegirlConfig,
   saveMoegirlConfig,
   type MoegirlConfig,
+  type MoegirlScopeOverride,
 } from "./config.ts";
 import { cleanPromptForMoegirlScan, extractConversationScopeKey } from "./envelope.ts";
 import {
@@ -45,6 +50,24 @@ function isAnaphoricAcgFollowup(cleaned: string): boolean {
   return ANAPHORIC_FOLLOWUP_RE.test(cleaned);
 }
 
+interface StyleRuntimeModule {
+  id: string;
+  getState: (scope?: string) => Record<string, unknown>;
+  patchConfig: (
+    patch: Record<string, unknown>,
+    opts?: { scope?: string },
+  ) => Promise<Record<string, unknown>>;
+  resetScope: (scope?: string) => void;
+}
+
+function getStyleRegistry(): Map<string, StyleRuntimeModule> {
+  const g = globalThis as { __piStyleModules__?: Map<string, StyleRuntimeModule> };
+  if (!g.__piStyleModules__) {
+    g.__piStyleModules__ = new Map<string, StyleRuntimeModule>();
+  }
+  return g.__piStyleModules__;
+}
+
 interface MoegirlConvState {
   stickyEntities: MoegirlEntity[];
   stickyAt: number;
@@ -67,6 +90,25 @@ function getConvState(map: Map<string, MoegirlConvState>, key: string): MoegirlC
   return fresh;
 }
 
+function deleteMatchingScopes<T>(map: Map<string, T>, rawScope?: string): void {
+  const target = (rawScope ?? "").trim();
+  if (!target || target === "*" || target.toLowerCase() === "global") {
+    map.clear();
+    return;
+  }
+  const lower = target.toLowerCase();
+  if (lower.endsWith("*")) {
+    const prefix = lower.slice(0, -1);
+    for (const k of [...map.keys()]) {
+      if (k.toLowerCase().startsWith(prefix)) map.delete(k);
+    }
+    return;
+  }
+  for (const k of [...map.keys()]) {
+    if (k.toLowerCase() === lower) map.delete(k);
+  }
+}
+
 function tickCooldownMap(cooldowns: Map<string, number>): Set<string> {
   const active = new Set<string>();
   for (const [k, v] of cooldowns) {
@@ -81,6 +123,39 @@ function tickCooldownMap(cooldowns: Map<string, number>): Set<string> {
   return active;
 }
 
+function parseBoolToken(val: string): boolean | undefined {
+  const v = val.toLowerCase();
+  if (v === "true" || v === "on" || v === "1") return true;
+  if (v === "false" || v === "off" || v === "0") return false;
+  return undefined;
+}
+
+function parseScopeKeyValues(tokens: string[]): MoegirlScopeOverride | null {
+  const out: MoegirlScopeOverride = {};
+  for (const tok of tokens) {
+    const eq = tok.indexOf("=");
+    if (eq <= 0) return null;
+    const key = tok.slice(0, eq).trim().toLowerCase();
+    const val = tok.slice(eq + 1).trim();
+    if (key === "enabled") {
+      const b = parseBoolToken(val);
+      if (b === undefined) return null;
+      out.enabled = b;
+    } else if (key === "auto" || key === "autoprefetch") {
+      const b = parseBoolToken(val);
+      if (b === undefined) return null;
+      out.autoPrefetch = b;
+    } else if (key === "max" || key === "maxinject") {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 1 || n > 5) return null;
+      out.maxInject = Math.round(n);
+    } else {
+      return null;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export interface MoegirlExtensionOptions {
   baseDbPath?: string;
   agentDir?: string;
@@ -93,6 +168,7 @@ export default function moegirlExtension(
 ): void {
   let config: MoegirlConfig = { ...DEFAULT_MOEGIRL_CONFIG };
   let configLoaded = false;
+  let lastCtx: ExtensionContext | undefined;
   const store = new MoegirlStore({
     baseDbPath: extOptions?.baseDbPath,
     agentDir: extOptions?.agentDir,
@@ -101,8 +177,35 @@ export default function moegirlExtension(
   let syncRunning = false;
   const convStates = new Map<string, MoegirlConvState>();
 
+  const setStatus = (ctx: ExtensionContext | undefined, text: string): void => {
+    if (!ctx) return;
+    try {
+      ctx.ui.setStatus?.("pi-moegirl", text);
+    } catch {}
+  };
+
+  const formatStatusBadge = (): string => {
+    if (!config.enabled) return "moegirl off";
+    return config.autoPrefetch ? "moegirl: auto" : "moegirl: tool";
+  };
+
+  const refreshConfigFromDisk = (): boolean => {
+    store.setAgentDir(extOptions?.agentDir);
+    const loaded = loadMoegirlConfigSync(extOptions?.agentDir);
+    if (!configLoaded || loaded.changed) {
+      config = loaded.config;
+      configLoaded = true;
+      setStatus(lastCtx, formatStatusBadge());
+      return true;
+    }
+    return false;
+  };
+
   const ensureConfigLoaded = async (): Promise<void> => {
-    if (configLoaded) return;
+    if (configLoaded) {
+      refreshConfigFromDisk();
+      return;
+    }
     store.setAgentDir(extOptions?.agentDir);
     config = await loadMoegirlConfig(extOptions?.agentDir);
     configLoaded = true;
@@ -121,16 +224,49 @@ export default function moegirlExtension(
     return matcher;
   };
 
-  const setStatus = (ctx: ExtensionContext, text: string): void => {
-    try {
-      ctx.ui.setStatus?.("pi-moegirl", text);
-    } catch {}
+  const moduleEntry: StyleRuntimeModule = {
+    id: "moegirl",
+    getState(scope?: string) {
+      refreshConfigFromDisk();
+      return {
+        config: cloneMoegirlConfig(config),
+        ...(scope ? { effective: resolveEffectiveMoegirlConfig(config, scope) } : {}),
+      };
+    },
+    async patchConfig(patch: Record<string, unknown>, opts?: { scope?: string }) {
+      refreshConfigFromDisk();
+      const targetScope = opts?.scope?.trim();
+      if (targetScope && targetScope.toLowerCase() !== "global") {
+        const nextScopes = { ...(config.scopes ?? {}) };
+        if (Object.keys(patch).length === 0) {
+          delete nextScopes[targetScope];
+        } else {
+          const merged = { ...(nextScopes[targetScope] ?? {}), ...patch };
+          for (const [k, v] of Object.entries(merged)) {
+            if (v === undefined) delete (merged as Record<string, unknown>)[k];
+          }
+          if (Object.keys(merged).length === 0) delete nextScopes[targetScope];
+          else nextScopes[targetScope] = merged as MoegirlScopeOverride;
+        }
+        config = normalizeMoegirlConfig({
+          ...config,
+          scopes: Object.keys(nextScopes).length > 0 ? nextScopes : undefined,
+        });
+      } else {
+        config = normalizeMoegirlConfig({ ...config, ...patch });
+      }
+      configLoaded = true;
+      await saveMoegirlConfig(config, extOptions?.agentDir);
+      if (config.enabled) ensureMatcher();
+      setStatus(lastCtx, formatStatusBadge());
+      return moduleEntry.getState(targetScope);
+    },
+    resetScope(scope?: string) {
+      deleteMatchingScopes(convStates, scope);
+    },
   };
 
-  const formatStatusBadge = (): string => {
-    if (!config.enabled) return "moegirl off";
-    return config.autoPrefetch ? "moegirl: auto" : "moegirl: tool";
-  };
+  getStyleRegistry().set("moegirl", moduleEntry);
 
   if (typeof pi.registerTool === "function") {
     pi.registerTool({
@@ -328,6 +464,8 @@ export default function moegirlExtension(
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    lastCtx = ctx;
+    getStyleRegistry().set("moegirl", moduleEntry);
     convStates.clear();
     store.setAgentDir(extOptions?.agentDir);
     config = await loadMoegirlConfig(extOptions?.agentDir);
@@ -337,13 +475,17 @@ export default function moegirlExtension(
   });
 
   pi.on("session_shutdown", async () => {
+    const reg = getStyleRegistry();
+    if (reg.get("moegirl") === moduleEntry) reg.delete("moegirl");
+    lastCtx = undefined;
     convStates.clear();
     store.close();
     matcher = null;
   });
 
-  pi.on("before_agent_start", async (event) => {
-    await ensureConfigLoaded();
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (ctx) lastCtx = ctx;
+    refreshConfigFromDisk();
     const options = event.systemPromptOptions;
     if (!options) return;
 
@@ -364,21 +506,23 @@ export default function moegirlExtension(
       return undefined;
     };
 
-    if (!config.enabled || !config.autoPrefetch) {
-      convStates.clear();
-      return clearInjected();
-    }
-
     const rawPrompt =
       "prompt" in event && typeof (event as { prompt?: unknown }).prompt === "string"
         ? (event as { prompt: string }).prompt
         : undefined;
+    const convKey = extractConversationScopeKey(rawPrompt);
+    const effective = resolveEffectiveMoegirlConfig(config, convKey);
+
+    if (!effective.enabled || !effective.autoPrefetch) {
+      convStates.delete(convKey);
+      return clearInjected();
+    }
+
     const cleaned = cleanPromptForMoegirlScan(rawPrompt);
     if (!cleaned) {
       return clearInjected();
     }
 
-    const convKey = extractConversationScopeKey(rawPrompt);
     const conv = getConvState(convStates, convKey);
     const cooledEntityKeys = tickCooldownMap(conv.cooldowns);
 
@@ -386,7 +530,7 @@ export default function moegirlExtension(
       cleanedText: cleaned,
       store,
       matcher: ensureMatcher(),
-      maxInject: config.maxInject,
+      maxInject: effective.maxInject,
     });
 
     if (match.kind !== "none") {
@@ -437,8 +581,9 @@ export default function moegirlExtension(
 
   pi.registerCommand("moegirl", {
     description:
-      "Moegirlpedia ACG graph: /moegirl status|on|off|auto [on|off]|max [1-5]|search <q>|attrs <a1> <a2>...|cv <name>|work <title>|add <title> | <works> | <summary> [| <aliases>]|del <title>|unmute <title>|sync",
+      "Moegirlpedia ACG graph: /moegirl status|on|off|auto [on|off]|max [1-5]|scope [list|set|clear]|search <q>|attrs <a1> <a2>...|cv <name>|work <title>|add <title> | <works> | <summary> [| <aliases>]|del <title>|unmute <title>|sync",
     handler: async (args, ctx) => {
+      lastCtx = ctx;
       await ensureConfigLoaded();
       const trimmed = (args ?? "").trim();
       const tokens = trimmed ? trimmed.split(/\s+/) : [];
@@ -448,10 +593,11 @@ export default function moegirlExtension(
       if (!cmd || cmd === "status") {
         const stats = store.getStats();
         const acCount = config.enabled ? ensureMatcher().patternCount : 0;
+        const scopeCount = Object.keys(config.scopes ?? {}).length;
         ctx.ui.notify(
           `pi-moegirl: ${config.enabled ? "on" : "off"}; auto-prefetch: ${
             config.autoPrefetch ? "on" : "off"
-          } (max=${config.maxInject}); chars: ${stats.characterCount}, works: ${
+          } (max=${config.maxInject}); scopes: ${scopeCount}; chars: ${stats.characterCount}, works: ${
             stats.workCount
           }, cvs: ${stats.cvCount}, attrs: ${stats.attrCount}${
             stats.datasetCutoff ? ` (cutoff ${stats.datasetCutoff})` : ""
@@ -499,6 +645,56 @@ export default function moegirlExtension(
         configLoaded = true;
         await saveMoegirlConfig(config, extOptions?.agentDir);
         ctx.ui.notify(`moegirl maxInject set to ${config.maxInject}`, "info");
+        return;
+      }
+
+      if (cmd === "scope" || cmd === "scopes") {
+        const subTokens = rest ? rest.split(/\s+/) : [];
+        const sub = (subTokens[0] ?? "list").toLowerCase();
+        if (sub === "list") {
+          const entries = Object.entries(config.scopes ?? {});
+          if (entries.length === 0) {
+            ctx.ui.notify("moegirl scopes: (none configured)", "info");
+          } else {
+            ctx.ui.notify(
+              entries.map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join("\n"),
+              "info",
+            );
+          }
+          return;
+        }
+        if (sub === "set" && subTokens.length >= 3) {
+          const scopeKey = subTokens[1]!;
+          const parsed = parseScopeKeyValues(subTokens.slice(2));
+          if (!parsed) {
+            ctx.ui.notify(
+              "usage: /moegirl scope set <scopeKey> <enabled=on|off|auto=on|off|max=1..5>...",
+              "warning",
+            );
+            return;
+          }
+          await moduleEntry.patchConfig(parsed as Record<string, unknown>, { scope: scopeKey });
+          ctx.ui.notify(`moegirl scope "${scopeKey}" updated`, "info");
+          return;
+        }
+        if (sub === "clear") {
+          const scopeKey = subTokens[1]?.trim();
+          if (!scopeKey || scopeKey.toLowerCase() === "all") {
+            delete config.scopes;
+            await saveMoegirlConfig(config, extOptions?.agentDir);
+            convStates.clear();
+            ctx.ui.notify("cleared all moegirl scopes", "info");
+            return;
+          }
+          await moduleEntry.patchConfig({}, { scope: scopeKey });
+          deleteMatchingScopes(convStates, scopeKey);
+          ctx.ui.notify(`cleared moegirl scope "${scopeKey}"`, "info");
+          return;
+        }
+        ctx.ui.notify(
+          "usage: /moegirl scope [list|set <scopeKey> <k=v>...|clear [scopeKey|all]]",
+          "warning",
+        );
         return;
       }
 
@@ -632,7 +828,7 @@ export default function moegirlExtension(
       }
 
       ctx.ui.notify(
-        "usage: /moegirl status|on|off|auto [on|off]|max [1-5]|search <q>|attrs <a1> <a2>...|cv <name>|work <title>|add <title> | <works> | <summary> [| <aliases>]|del <title>|unmute <title>|sync",
+        "usage: /moegirl status|on|off|auto [on|off]|max [1-5]|scope [list|set|clear]|search <q>|attrs <a1> <a2>...|cv <name>|work <title>|add <title> | <works> | <summary> [| <aliases>]|del <title>|unmute <title>|sync",
         "warning",
       );
     },
@@ -647,8 +843,10 @@ export {
   extractEndfieldNoticesFromHtml,
   fetchAcgLive,
   formatLiveAcgResults,
+  loadMoegirlConfigSync,
   mergeMoegirlIntoForcedPrompt,
   MoegirlAhoCorasick,
   MoegirlStore,
+  resolveEffectiveMoegirlConfig,
   stripMoegirlSection,
 };
