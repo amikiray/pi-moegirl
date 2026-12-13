@@ -581,6 +581,9 @@ export default function moegirlExtension(
   pi.on("before_agent_start", async (event, ctx) => {
     if (ctx) lastCtx = ctx;
     refreshConfigFromDisk();
+    if (store.syncExternalChanges()) {
+      rebuildMatcher();
+    }
     const options = event.systemPromptOptions;
     if (!options) return;
 

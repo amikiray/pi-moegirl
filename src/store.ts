@@ -262,6 +262,7 @@ export class MoegirlStore {
   private overlayDb: DatabaseSync | null = null;
   private baseOpened = false;
   private cachedMuted: Set<string> | null = null;
+  private lastOverlayDataVersion: number | null = null;
 
   constructor(opts?: { baseDbPath?: string; agentDir?: string; overlayDbPath?: string }) {
     this.basePath = opts?.baseDbPath ?? DEFAULT_BASE_DB_PATH;
@@ -292,12 +293,44 @@ export class MoegirlStore {
 
   private closeOverlay(): void {
     this.cachedMuted = null;
+    this.lastOverlayDataVersion = null;
     if (this.overlayDb) {
       try {
         this.overlayDb.close();
       } catch {}
       this.overlayDb = null;
     }
+  }
+
+  private readOverlayDataVersion(db: DatabaseSync): number {
+    try {
+      const row = db.prepare("PRAGMA data_version").get() as { data_version?: unknown } | undefined;
+      return Number(row?.data_version ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  syncExternalChanges(): boolean {
+    if (!this.overlayDb) {
+      if (!existsSync(this.overlayPath)) return false;
+      const opened = this.openOverlay(false);
+      if (!opened) return false;
+      this.cachedMuted = null;
+      return true;
+    }
+    if (!existsSync(this.overlayPath)) {
+      this.closeOverlay();
+      return true;
+    }
+    const nextVer = this.readOverlayDataVersion(this.overlayDb);
+    if (this.lastOverlayDataVersion !== null && nextVer !== this.lastOverlayDataVersion) {
+      this.lastOverlayDataVersion = nextVer;
+      this.cachedMuted = null;
+      return true;
+    }
+    this.lastOverlayDataVersion = nextVer;
+    return false;
   }
 
   private openBase(): DatabaseSync | null {
@@ -319,6 +352,8 @@ export class MoegirlStore {
       mkdirSync(dirname(this.overlayPath), { recursive: true });
       const db = new DatabaseSync(this.overlayPath);
       db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 3000;
         CREATE TABLE IF NOT EXISTS user_characters (
           title TEXT PRIMARY KEY,
           works TEXT NOT NULL DEFAULT '',
@@ -333,6 +368,7 @@ export class MoegirlStore {
         );
       `);
       this.overlayDb = db;
+      this.lastOverlayDataVersion = this.readOverlayDataVersion(db);
       return db;
     } catch {
       return null;
