@@ -1,14 +1,15 @@
 const CHAT_HEADER_RE =
-  /^\[(?:telegram|onebot(?:11|-v11)?|qq|napcat|discord|feishu|slack|matrix)(?:[:|][^\]]*)?\][ \t]*/i;
+  /^\[(?:telegram|onebot(?:11|-v11)?|qq|napcat|web|discord|feishu|slack|matrix)(?:[:|][^\]]*)?\][ \t]*/i;
 
 const HEADER_CAPTURE_RE =
-  /^\[((?:telegram|onebot(?:11|-v11)?|qq|napcat|discord|feishu|slack|matrix))([:|][^\]]*)?\]/i;
+  /^\[((?:telegram|onebot(?:11|-v11)?|qq|napcat|web|discord|feishu|slack|matrix))([:|][^\]]*)?\]/i;
 
 const FOLDED_CURRENT_RE =
   /\n\nCurrent (?:[A-Za-z0-9_-]+ )?message:[ \t]*\n?/gi;
 
 const TRAILER_BLOCK_RE =
   /(?:^|\n\n)\[(?:attachments|outputs|reply|forward|voice|image|record|video|file|time|guest|sender|group)(?:[:|][^\]]*)?\](?=[\s\n]|$)/i;
+const GROUP_OR_GUEST_TRAILER_RE = /\n\n\[(?:group|guest)(?:[:|][^\]]*)?\](?=[\s\n]|$)/i;
 
 const REPLY_ONLY_RE = /^(?:\n\n)?\[reply(?:\]|[:|])/i;
 const CQ_TAG_RE = /\[CQ:[a-zA-Z0-9_.-]+(?:,[^\]]*)?\]/g;
@@ -24,13 +25,84 @@ function unescapeCqEntities(text: string): string {
     .replace(/&amp;/g, "&");
 }
 
+function sanitizeWebToken(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s:|;,]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function extractWebScopeKey(rawAttr: string, fullTrimmed: string): string {
+  let threadId = "";
+  let groupId = "";
+  let guestId = "";
+  let isGroup = GROUP_OR_GUEST_TRAILER_RE.test(fullTrimmed);
+
+  for (const part of rawAttr.split(/[|:;,]/)) {
+    const token = part.trim();
+    if (!token || /^from-thread:/i.test(token)) continue;
+    const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
+    if (kv) {
+      const k = kv[1]!.toLowerCase();
+      const v = sanitizeWebToken(kv[2]!);
+      if (!v) continue;
+      if (k === "thread" || k === "id" || k === "session" || k === "chat") {
+        if (v === "group" || v === "public") isGroup = true;
+        else threadId = v;
+      } else if (k === "group" || k === "room" || k === "channel") {
+        isGroup = true;
+        if (v !== "true" && v !== "1") groupId = v;
+      } else if (k === "guest" || k === "visitor") {
+        isGroup = true;
+        if (v !== "true" && v !== "1") guestId = v;
+        else if (!guestId) guestId = "anonymous";
+      } else if (k === "type" || k === "mode" || k === "scene") {
+        if (v === "group" || v === "public") isGroup = true;
+        else if (v === "guest") {
+          isGroup = true;
+          if (!guestId) guestId = "anonymous";
+        }
+      }
+      continue;
+    }
+
+    const low = sanitizeWebToken(token);
+    if (!low) continue;
+    if (low === "group" || low === "public") {
+      isGroup = true;
+    } else if (low === "guest") {
+      isGroup = true;
+      if (!guestId) guestId = "anonymous";
+    } else if (low !== "private" && low !== "owner") {
+      if (!threadId) threadId = low;
+    }
+  }
+
+  if (guestId) {
+    return threadId && threadId !== guestId
+      ? `web:guest:${guestId}:${threadId}`
+      : `web:guest:${guestId}`;
+  }
+  if (isGroup || groupId) {
+    return `web:group:${groupId || threadId || "public"}`;
+  }
+  return threadId ? `web:${threadId}` : "web:default";
+}
+
 export function extractConversationScopeKey(prompt: string | undefined): string {
   if (!prompt) return "local:default";
-  const m = HEADER_CAPTURE_RE.exec(prompt.trimStart());
+  const trimmed = prompt.trimStart().replace(/\r\n/g, "\n");
+  const m = HEADER_CAPTURE_RE.exec(trimmed);
   if (!m) return "local:default";
   const rawPlatform = m[1]!.toLowerCase();
   const platform = /^(?:onebot|qq|napcat)/.test(rawPlatform) ? "onebot" : rawPlatform;
   const rawAttr = (m[2] ?? "").slice(1);
+
+  if (platform === "web") {
+    return extractWebScopeKey(rawAttr, trimmed);
+  }
+
   if (!rawAttr) return `${platform}:default`;
 
   if (platform === "onebot") {
