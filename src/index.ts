@@ -10,7 +10,13 @@ import {
   type MoegirlConfig,
 } from "./config.ts";
 import { cleanPromptForMoegirlScan } from "./envelope.ts";
-import { analyzeMoegirlTurn, MoegirlAhoCorasick } from "./matcher.ts";
+import {
+  extractEndfieldNoticesFromHtml,
+  fetchAcgLive,
+  formatLiveAcgResults,
+  type LiveAcgSource,
+} from "./live.ts";
+import { analyzeMoegirlTurn, MoegirlAhoCorasick, type MoegirlTurnMatch } from "./matcher.ts";
 import {
   buildMoegirlContextSection,
   formatMoegirlEntity,
@@ -24,10 +30,20 @@ import { MoegirlStore } from "./store.ts";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
 const BUILD_SCRIPT = join(PKG_ROOT, "scripts", "build-moegirl-db.mjs");
+const CARRYOVER_TTL_MS = 10 * 60 * 1000;
+const ANAPHORIC_FOLLOWUP_RE =
+  /(?:她|他|这角色|那角色|这个角色|那个角色|这人|那人|这位|那位|这游戏|那游戏|这部番|那部番|声优|cv|配音|谁配|哪部番|什么游戏|叫什么|外号|萌点)/iu;
+
+function isAnaphoricAcgFollowup(cleaned: string): boolean {
+  const len = [...cleaned].length;
+  if (len === 0 || len > 18) return false;
+  return ANAPHORIC_FOLLOWUP_RE.test(cleaned);
+}
 
 export interface MoegirlExtensionOptions {
   baseDbPath?: string;
   agentDir?: string;
+  fetchImpl?: typeof fetch;
 }
 
 export default function moegirlExtension(
@@ -42,6 +58,22 @@ export default function moegirlExtension(
   });
   let matcher: MoegirlAhoCorasick | null = null;
   let syncRunning = false;
+  let previousMatch: { match: MoegirlTurnMatch; at: number } | null = null;
+  const banterCooldowns = new Map<string, number>();
+
+  const tickCooldowns = (): Set<string> => {
+    const active = new Set<string>();
+    for (const [k, v] of banterCooldowns) {
+      if (v > 0) {
+        active.add(k);
+        if (v - 1 <= 0) banterCooldowns.delete(k);
+        else banterCooldowns.set(k, v - 1);
+      } else {
+        banterCooldowns.delete(k);
+      }
+    }
+    return active;
+  };
 
   const ensureConfigLoaded = async (): Promise<void> => {
     if (configLoaded) return;
@@ -58,6 +90,7 @@ export default function moegirlExtension(
   };
 
   const rebuildMatcher = (): MoegirlAhoCorasick => {
+    banterCooldowns.clear();
     matcher = new MoegirlAhoCorasick(store.listOrganicPatterns());
     return matcher;
   };
@@ -84,6 +117,7 @@ export default function moegirlExtension(
       promptGuidelines: [
         "Skip calling search_moegirl when <moegirl_wiki> in the system prompt already covers the character or work mentioned by the user.",
         "Use `attrs` (e.g. ['蓝发', '败犬', '吃货']) to intersect moe attributes ranked by Bangumi popularity, or `work` / `cv` to list characters from a franchise or voice actor.",
+        "For live post-2025 game version updates, active banners, newly added operators, or upcoming patch dates, call `fetch_acg_live` directly instead of scraping web pages via `bash`.",
         "During casual chat, use retrieved character lore naturally without reciting raw infobox stats unless the user asked for details.",
       ],
       parameters: objectSchema({
@@ -141,7 +175,7 @@ export default function moegirlExtension(
             content: [
               {
                 type: "text",
-                text: "No matching entry found in local Moegirlpedia graph (dataset cutoff ~2025-12-28). Do not fabricate voice actors or profile stats.",
+                text: "No matching entry found in local Moegirlpedia graph (base dataset cutoff ~2025-12-28). If this is a newly released post-2025 character, banner, or version update, call `fetch_acg_live` once instead of using `bash`. Do not fabricate voice actors or profile stats.",
               },
             ],
             details: { query, attrs, work, cv, count: 0 },
@@ -149,7 +183,7 @@ export default function moegirlExtension(
         }
 
         const rendered = [
-          `Found ${hits.length} Moegirlpedia entry(s) (use naturally in conversation; avoid reciting raw stats unless asked):`,
+          `Found ${hits.length} Moegirlpedia entry(s) (use Official Simplified Chinese names naturally in conversation; avoid reciting raw stats unless asked):`,
           "",
           ...hits.map((h) => formatMoegirlEntity(h, "tool")),
         ].join("\n");
@@ -169,9 +203,107 @@ export default function moegirlExtension(
         };
       },
     });
+
+    pi.registerTool({
+      name: "fetch_acg_live",
+      label: "Fetch Live Chinese ACG Wiki & Official Game Notices",
+      description:
+        "Fast (<2s), SSRF-safe live lookup against official Chinese Arknights: Endfield announcements (endfield.hypergryph.com/news), live Chinese Moegirlpedia MediaWiki API, and BWiki MediaWiki API. Returns official Simplified Chinese operator/character names, version patch notes, banner schedules, and latest wiki extracts.",
+      promptSnippet:
+        "Live Chinese ACG notices & Moegirl/BWiki API (<2s). Use INSTEAD OF `bash`/`curl` whenever asked about latest game versions, newly added operators/characters, current banners, or upcoming patch dates.",
+      promptGuidelines: [
+        "Prefer `fetch_acg_live` over `bash` for ANY live ACG/gacha version, new operator, banner schedule, or post-2025 character lookup — never scrape overseas `/en-us` pages or run multi-step `curl` search loops.",
+        "Always answer with official Simplified Chinese names from the returned Chinese notices/wiki (e.g. '小刻', '米米诺', never overseas English spellings like 'Kay' or 'Mimino').",
+        "If the official announcement timeline shows only the current version and no preview/date for the next version yet, state directly in 1–2 casual sentences that the next version hasn't been officially announced yet.",
+      ],
+      parameters: objectSchema(
+        {
+          query: stringProp(
+            "Simplified Chinese search query (e.g. '明日方舟：终末地 特许寻访 最新干员', '明日方舟：终末地 版本更新说明', '小刻 终末地')",
+          ),
+          source: stringProp(
+            "Optional source selector: 'auto' (default), 'endfield_news' (official Chinese Endfield notices), 'moegirl' (live Moegirlpedia), or 'bwiki'",
+          ),
+          bwikiGame: stringProp(
+            "Optional BWiki game slug when querying BWiki: 'arknights', 'sr', 'ys', 'zzz', or 'mc'",
+          ),
+          limit: optionalIntProp({
+            description: "Maximum items per source (1-5, default 3)",
+            minimum: 1,
+            maximum: 5,
+          }),
+        },
+        ["query"],
+      ) as never,
+      async execute(_toolCallId, rawParams) {
+        await ensureConfigLoaded();
+        const params = (rawParams ?? {}) as {
+          query?: unknown;
+          source?: unknown;
+          bwikiGame?: unknown;
+          limit?: unknown;
+        };
+        const query = typeof params.query === "string" ? params.query.trim() : "";
+        if (!query) {
+          return {
+            content: [{ type: "text", text: "Provide a non-empty `query` for fetch_acg_live." }],
+            details: { count: 0 },
+          };
+        }
+
+        const rawSource = typeof params.source === "string" ? params.source.trim() : "auto";
+        const source: LiveAcgSource =
+          rawSource === "endfield_news" || rawSource === "moegirl" || rawSource === "bwiki"
+            ? rawSource
+            : "auto";
+        const bwikiGame = typeof params.bwikiGame === "string" ? params.bwikiGame.trim() : undefined;
+        const limit =
+          typeof params.limit === "number" && Number.isFinite(params.limit)
+            ? Math.max(1, Math.min(5, Math.round(params.limit)))
+            : 3;
+
+        const items = await fetchAcgLive({
+          query,
+          source,
+          bwikiGame,
+          limit,
+          fetchImpl: extOptions?.fetchImpl,
+        });
+
+        if (items.length === 0) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "No live Chinese wiki or official notice matched this query. Answer concisely based on known facts or state honestly that official announcements haven't been posted yet (do not fall back to slow `bash` search-engine scraping).",
+              },
+            ],
+            details: { query, source, count: 0 },
+          };
+        }
+
+        const rendered = [
+          `Live Chinese ACG results (${items.length} item(s) — use official Simplified Chinese names only):`,
+          "",
+          formatLiveAcgResults(items),
+        ].join("\n");
+
+        return {
+          content: [{ type: "text", text: rendered }],
+          details: {
+            query,
+            source,
+            count: items.length,
+            titles: items.map((i) => i.title),
+          },
+        };
+      },
+    });
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    previousMatch = null;
+    banterCooldowns.clear();
     store.setAgentDir(extOptions?.agentDir);
     config = await loadMoegirlConfig(extOptions?.agentDir);
     configLoaded = true;
@@ -180,6 +312,8 @@ export default function moegirlExtension(
   });
 
   pi.on("session_shutdown", async () => {
+    previousMatch = null;
+    banterCooldowns.clear();
     store.close();
     matcher = null;
   });
@@ -207,6 +341,8 @@ export default function moegirlExtension(
     };
 
     if (!config.enabled || !config.autoPrefetch) {
+      previousMatch = null;
+      banterCooldowns.clear();
       return clearInjected();
     }
 
@@ -219,13 +355,44 @@ export default function moegirlExtension(
       return clearInjected();
     }
 
-    const match = analyzeMoegirlTurn({
+    const cooledEntityKeys = tickCooldowns();
+    let match = analyzeMoegirlTurn({
       cleanedText: cleaned,
       store,
       matcher: ensureMatcher(),
       maxInject: config.maxInject,
     });
-    const section = buildMoegirlContextSection(match);
+
+    if (match.kind !== "none") {
+      if (match.kind === "banter") {
+        for (const ent of match.entities) {
+          const label =
+            ent.entityType === "cv" || ent.entityType === "moe_attr" ? ent.name : ent.title;
+          const key = `${ent.entityType}:${label.toLowerCase()}`;
+          if (!cooledEntityKeys.has(key)) {
+            banterCooldowns.set(key, 2);
+          }
+        }
+      }
+      previousMatch = { match, at: Date.now() };
+    } else if (
+      previousMatch &&
+      Date.now() - previousMatch.at <= CARRYOVER_TTL_MS &&
+      isAnaphoricAcgFollowup(cleaned)
+    ) {
+      const carriedEntities =
+        previousMatch.match.kind !== "none" ? previousMatch.match.entities : [];
+      match = {
+        kind: "explain",
+        query: cleaned,
+        entities: carriedEntities,
+      };
+      previousMatch = null;
+    } else {
+      previousMatch = null;
+    }
+
+    const section = buildMoegirlContextSection(match, { cooledEntityKeys });
     if (!section) {
       return clearInjected();
     }
@@ -449,6 +616,9 @@ export {
   analyzeMoegirlTurn,
   buildMoegirlContextSection,
   cleanPromptForMoegirlScan,
+  extractEndfieldNoticesFromHtml,
+  fetchAcgLive,
+  formatLiveAcgResults,
   mergeMoegirlIntoForcedPrompt,
   MoegirlAhoCorasick,
   MoegirlStore,

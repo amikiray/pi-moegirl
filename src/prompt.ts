@@ -13,6 +13,7 @@ const MOEGIRL_CLOSE = `</${MOEGIRL_SECTION_KEY}>`;
 const MOEGIRL_TAG_ESCAPE_RE = /<\s*(\/?)\s*moegirl_wiki\s*>/gi;
 const STANDALONE_BLOCK_RE =
   /(?:^|\r?\n+)<moegirl_wiki>\r?\n[\s\S]*?\r?\n<\/moegirl_wiki>(?:\r?\n+|$)/g;
+const DEFAULT_MAX_MOEGIRL_SECTION_CHARS = 1400;
 
 function sanitizeSectionTags(text: string): string {
   return text.replace(MOEGIRL_TAG_ESCAPE_RE, "＜$1moegirl_wiki＞");
@@ -29,6 +30,22 @@ function formatGender(g: string): string {
   if (g === "male") return "男";
   if (g === "other") return "其他";
   return "";
+}
+
+function entityKey(ent: MoegirlEntity): string {
+  const label = ent.entityType === "cv" || ent.entityType === "moe_attr" ? ent.name : ent.title;
+  return `${ent.entityType}:${label.toLowerCase()}`;
+}
+
+function formatCooledEntityDigest(ent: MoegirlEntity): string {
+  if (ent.entityType === "character") {
+    return `- 角色：${sanitizeSectionTags(ent.title)}（近期已激活设定冷却中：自然延续对话，切勿重复上一轮刚用过的外号梗或台词）`;
+  }
+  if (ent.entityType === "work") {
+    return `- 作品：${sanitizeSectionTags(ent.title)}（近期已激活设定冷却中：自然顺着聊即可）`;
+  }
+  const name = ent.entityType === "cv" || ent.entityType === "moe_attr" ? ent.name : "";
+  return `- ${sanitizeSectionTags(name)}（近期已激活设定冷却中）`;
 }
 
 function formatCharacterDigest(
@@ -121,9 +138,23 @@ export function formatMoegirlEntity(
   return formatAttrDigest(entity);
 }
 
-export function buildMoegirlContextSection(match: MoegirlTurnMatch): string {
+function appendWithinBudget(parts: string[], blocks: string[], maxChars: number): void {
+  let used = parts.join("\n").length;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    if (i > 0 && used + 1 + block.length > maxChars) break;
+    parts.push(block);
+    used += 1 + block.length;
+  }
+}
+
+export function buildMoegirlContextSection(
+  match: MoegirlTurnMatch,
+  opts?: { cooledEntityKeys?: ReadonlySet<string>; maxSectionChars?: number },
+): string {
   if (match.kind === "none" || match.entities.length === 0) return "";
 
+  const budget = Math.max(300, opts?.maxSectionChars ?? DEFAULT_MAX_MOEGIRL_SECTION_CHARS);
   const parts: string[] = [];
   if (match.kind === "banter") {
     parts.push(
@@ -132,9 +163,12 @@ export function buildMoegirlContextSection(match: MoegirlTurnMatch): string {
       "- Treat these notes strictly as silent insider knowledge so you recognize nicknames, franchises, voice actors, and character traits accurately. NEVER recite encyclopedia stats (birthday, height, blood type, tag lists) unless the user asked.",
       "",
     );
-    for (const ent of match.entities) {
-      parts.push(formatMoegirlEntity(ent, "banter"));
-    }
+    const blocks = match.entities.map((ent) =>
+      opts?.cooledEntityKeys?.has(entityKey(ent))
+        ? formatCooledEntityDigest(ent)
+        : formatMoegirlEntity(ent, "banter"),
+    );
+    appendWithinBudget(parts, blocks, budget);
     return sanitizeSectionTags(parts.join("\n").trim());
   }
 
@@ -143,9 +177,11 @@ export function buildMoegirlContextSection(match: MoegirlTurnMatch): string {
     "- The user is explicitly asking about this ACG character, work, voice actor, or moe trait. Answer naturally and accurately in 1–2 casual conversational sentences without dumping a stiff wiki infobox.",
     "",
   );
-  for (const ent of match.entities) {
-    parts.push(formatMoegirlEntity(ent, "explain"));
-  }
+  appendWithinBudget(
+    parts,
+    match.entities.map((ent) => formatMoegirlEntity(ent, "explain")),
+    budget,
+  );
   return sanitizeSectionTags(parts.join("\n").trim());
 }
 

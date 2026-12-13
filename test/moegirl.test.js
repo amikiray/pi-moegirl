@@ -7,6 +7,7 @@ import moegirlExtension, {
   analyzeMoegirlTurn,
   buildMoegirlContextSection,
   cleanPromptForMoegirlScan,
+  extractEndfieldNoticesFromHtml,
   mergeMoegirlIntoForcedPrompt,
   MoegirlAhoCorasick,
   MoegirlStore,
@@ -111,11 +112,46 @@ describe("pi-moegirl 45,998-character graph lookup, Aho-Corasick precision & zer
     }
   });
 
-  it("answers explicit character, CV, work roster, and multi-attribute intersection queries accurately", () => {
+  it("answers explicit character, CV, work roster, normalized role-suffix queries, and multi-attribute intersections", () => {
     const agentDir = mkdtempSync(join(tmpdir(), "pi-moegirl-graph-"));
     const store = new MoegirlStore({ agentDir });
 
     try {
+      store.upsertUserCharacter({
+        title: "米米诺",
+        works: "明日方舟：终末地",
+        aliases: "Mimino",
+        summary: "1.7.2版本实装的五星干员。",
+      });
+      store.upsertUserCharacter({
+        title: "小刻",
+        works: "明日方舟：终末地",
+        aliases: "Kay、刻俄柏",
+        cvs: "吱毛、濑户麻沙美",
+        summary: "1.7.2版本「穿越甚大蘑境与你相逢」实装的六星罗德岛干员。",
+      });
+
+      const genericSuffixHits = store.searchGraph({
+        query: "明日方舟：终末地 干员",
+        work: "明日方舟：终末地",
+        limit: 5,
+      });
+      assert.ok(genericSuffixHits.length >= 3);
+      assert.equal(genericSuffixHits[0]?.entityType, "work");
+      assert.ok(
+        genericSuffixHits[0]?.entityType === "work" &&
+          genericSuffixHits[0].topChars.startsWith("小刻、米米诺"),
+      );
+      assert.ok(
+        genericSuffixHits.some((e) => e.entityType === "character" && e.title === "小刻"),
+      );
+
+      const prefixOnlyHits = store.searchGraph({
+        query: "明日方舟：终末地 最新 干员",
+        limit: 4,
+      });
+      assert.ok(prefixOnlyHits.some((e) => e.entityType === "character" && e.title === "小刻"));
+
       const matcher = new MoegirlAhoCorasick(store.listOrganicPatterns());
 
       const whoNickname = analyzeMoegirlTurn({
@@ -165,7 +201,8 @@ describe("pi-moegirl 45,998-character graph lookup, Aho-Corasick precision & zer
       assert.equal(askWork.entities[0]?.entityType, "work");
       assert.ok(
         askWork.entities[0]?.entityType === "work" &&
-          askWork.entities[0].topChars.includes("佩丽卡"),
+          askWork.entities[0].topChars.includes("佩丽卡") &&
+          askWork.entities[0].topChars.includes("小刻"),
       );
 
       const askBackRef = analyzeMoegirlTurn({
@@ -195,14 +232,64 @@ describe("pi-moegirl 45,998-character graph lookup, Aho-Corasick precision & zer
   });
 });
 
-describe("pi-moegirl extension hooks, tool, commands, tag sanitization, and 3-way coexistence", () => {
-  it("coexists with <poke_style> and <meme_wiki>, prevents </moegirl_wiki> breakout, and supports overlay CRUD", async () => {
+describe("pi-moegirl extension hooks, scanDepth=2 carryover, fetch_acg_live, and 3-way coexistence", () => {
+  it("coexists with <poke_style> and <meme_wiki>, supports scanDepth=2 follow-ups, parses live notices, and prevents breakout", async () => {
     const agentDir = mkdtempSync(join(tmpdir(), "pi-moegirl-ext-"));
 
     try {
       const handlers = new Map();
       const tools = new Map();
       const notifications = [];
+
+      const rscPayload = JSON.stringify(
+        '1a:[{"cid":"8535","tab":"notices","sticky":true,"title":"「锻砧、行囊与蜜糖」特许寻访说明","author":"终末地","displayTime":1795492800,"cover":"","extraCover":"","brief":"新六星干员【小刻】与五星干员【米米诺】限时寻访开启。"}]',
+      );
+      const mockNewsHtml = `<script>self.__next_f.push([1,${rscPayload}])</script>`;
+      const parsedNotices = extractEndfieldNoticesFromHtml(mockNewsHtml);
+      assert.equal(parsedNotices.length, 1);
+      assert.equal(parsedNotices[0]?.title, "「锻砧、行囊与蜜糖」特许寻访说明");
+
+      const mockFetch = async (input) => {
+        const u = String(input);
+        if (u.includes("/news/8535")) {
+          return new Response(
+            "<html><body><h1>「锻砧、行囊与蜜糖」特许寻访说明</h1><p>2026年11月25日更新后，全新六星干员【小刻】与五星干员【米米诺】正式加入特许寻访。</p></body></html>",
+            { status: 200 },
+          );
+        }
+        if (u.includes("/news")) {
+          return new Response(mockNewsHtml, { status: 200 });
+        }
+        if (u.includes("prop=extracts")) {
+          return new Response(
+            JSON.stringify({
+              query: {
+                pages: {
+                  "101": {
+                    title: "小刻",
+                    extract: "小刻是《明日方舟：终末地》1.7.2版本登场的罗德岛佩洛族六星干员。",
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            query: {
+              search: [
+                {
+                  title: "小刻",
+                  snippet: "<span>小刻</span>是终末地六星干员",
+                  timestamp: "2026-11-26T08:00:00Z",
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      };
 
       const pi = {
         on(ev, h) {
@@ -231,10 +318,20 @@ describe("pi-moegirl extension hooks, tool, commands, tag sanitization, and 3-wa
         for (const h of handlers.get("cmd:moegirl") || []) await h(argStr, ctx);
       };
 
-      moegirlExtension(pi, { agentDir });
+      moegirlExtension(pi, { agentDir, fetchImpl: mockFetch });
       await emit("session_start");
 
       assert.ok(tools.has("search_moegirl"));
+      assert.ok(tools.has("fetch_acg_live"));
+
+      const liveRes = await tools.get("fetch_acg_live").execute("live-1", {
+        query: "明日方舟：终末地 最近加入的干员",
+        limit: 2,
+      });
+      assert.ok(liveRes.details.count >= 2);
+      assert.match(liveRes.content[0].text, /小刻/);
+      assert.match(liveRes.content[0].text, /米米诺/);
+
       const attrToolRes = await tools.get("search_moegirl").execute("call-1", {
         attrs: ["蓝发", "败犬", "吃货"],
         limit: 3,
@@ -268,9 +365,21 @@ describe("pi-moegirl extension hooks, tool, commands, tag sanitization, and 3-wa
       assert.ok(res1?.systemPrompt?.includes("<moegirl_wiki>"));
       assert.ok(res1?.systemPrompt?.includes("丰川祥子"));
 
+      const turnFollowup = {
+        prompt: "[telegram] 她的声优是谁？",
+        systemPrompt: res1.systemPrompt,
+        systemPromptOptions: {
+          sections: {},
+          forceSystemPrompt: res1.systemPrompt,
+        },
+      };
+      const resFollowup = await emit("before_agent_start", turnFollowup);
+      assert.ok(resFollowup?.systemPrompt?.includes("<moegirl_wiki>"));
+      assert.ok(resFollowup?.systemPrompt?.includes("高尾奏音"));
+
       const turn2 = {
         prompt: "[telegram] 今天晚上吃红烧肉配米饭",
-        systemPrompt: res1.systemPrompt,
+        systemPrompt: resFollowup.systemPrompt,
         systemPromptOptions: {
           sections: { moegirl_wiki: "STALE" },
           forceSystemPrompt: "You are Pi.\n\n<moegirl_wiki>\nSTALE\n</moegirl_wiki>",
@@ -304,6 +413,10 @@ describe("pi-moegirl extension hooks, tool, commands, tag sanitization, and 3-wa
       await runCmd("unmute 丰川祥子");
       await emit("before_agent_start", turnMuted);
       assert.match(turnMuted.systemPromptOptions.sections.moegirl_wiki, /丰川祥子/);
+      assert.match(turnMuted.systemPromptOptions.sections.moegirl_wiki, /登场作品：/);
+
+      await emit("before_agent_start", turnMuted);
+      assert.match(turnMuted.systemPromptOptions.sections.moegirl_wiki, /近期已激活设定冷却中/);
 
       const breakout = buildMoegirlContextSection({
         kind: "explain",

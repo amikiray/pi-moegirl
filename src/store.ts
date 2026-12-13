@@ -535,6 +535,48 @@ export class MoegirlStore {
     return null;
   }
 
+  private enrichWorkWithUserCharacters(work: MoegirlWork): MoegirlWork {
+    const over = this.openOverlay(false);
+    if (!over) return work;
+    const muted = this.mutedSet();
+    try {
+      const escaped = escapeLike(work.title);
+      const uRows = over
+        .prepare(
+          `SELECT title FROM user_characters
+           WHERE lower(works) LIKE '%' || lower(?) || '%' ESCAPE '\\'
+           ORDER BY rowid DESC`,
+        )
+        .all(escaped) as Array<{ title?: unknown }>;
+      if (uRows.length === 0) return work;
+
+      const existing = splitList(work.topChars);
+      const existingLower = new Set(existing.map((s) => s.toLowerCase()));
+      const added: string[] = [];
+      let extraCount = 0;
+
+      for (const r of uRows) {
+        const t = String(r.title ?? "").trim();
+        if (!t || muted.has(t.toLowerCase())) continue;
+        if (!existingLower.has(t.toLowerCase())) {
+          extraCount++;
+          added.push(t);
+          existingLower.add(t.toLowerCase());
+        }
+      }
+
+      if (added.length === 0) return work;
+      const mergedTop = [...added, ...existing].slice(0, 24).join("、");
+      return {
+        ...work,
+        charCount: work.charCount + extraCount,
+        topChars: mergedTop,
+      };
+    } catch {
+      return work;
+    }
+  }
+
   getWorkByTitle(title: string): MoegirlWork | null {
     const q = title.trim();
     if (!q) return null;
@@ -550,7 +592,7 @@ export class MoegirlStore {
         (base
           .prepare("SELECT * FROM works WHERE title_lower = ? LIMIT 1")
           .get(q.toLowerCase()) as Record<string, unknown> | undefined);
-      return row ? normalizeWorkRow(row) : null;
+      return row ? this.enrichWorkWithUserCharacters(normalizeWorkRow(row)) : null;
     } catch {
       return null;
     }
@@ -768,7 +810,9 @@ export class MoegirlStore {
         const w = normalizeWorkRow(r);
         if (!w.title || muted.has(w.title.toLowerCase())) continue;
         const stripped = w.title.replace(/[！!？?。.~～]+$/gu, "").trim();
-        if (stripped.toLowerCase() === q.toLowerCase()) return w;
+        if (stripped.toLowerCase() === q.toLowerCase()) {
+          return this.enrichWorkWithUserCharacters(w);
+        }
       }
     } catch {}
     return null;
@@ -857,11 +901,76 @@ export class MoegirlStore {
     return out;
   }
 
+  private normalizeGraphSearchInput(
+    rawQuery: string,
+    rawWork: string,
+    rawCv: string,
+  ): { query: string; work: string; cv: string } {
+    let q = rawQuery.trim();
+    let work = rawWork.trim();
+    const cv = rawCv.trim();
+
+    if (work && q) {
+      const wLower = work.toLowerCase();
+      if (q.toLowerCase() === wLower) {
+        q = "";
+      } else if (q.toLowerCase().startsWith(wLower)) {
+        q = q.slice(work.length).replace(/^[\s:：,，、/／|-]+/, "").trim();
+      }
+    }
+
+    if (cv && q) {
+      const cLower = cv.toLowerCase();
+      if (q.toLowerCase() === cLower) {
+        q = "";
+      } else if (q.toLowerCase().startsWith(cLower)) {
+        q = q.slice(cv.length).replace(/^[\s:：,，、/／|-]+/, "").trim();
+      }
+    }
+
+    if (!work && q.includes(" ")) {
+      const firstSpace = q.indexOf(" ");
+      const head = q.slice(0, firstSpace).trim();
+      const rest = q.slice(firstSpace + 1).trim();
+      if ([...head].length >= 2 && rest) {
+        const matchedWork = this.getWorkByTitle(head) ?? this.findWorkByNormalizedTitle(head);
+        if (matchedWork) {
+          work = matchedWork.title;
+          q = rest;
+        }
+      }
+    }
+
+    const genericPhraseRe =
+      /^(?:最近|最新|近期)?(?:新)?(?:加入|实装|上线|更新|登场|推出)?的?(?:新)?(?:干员|角色|人物|成员|声优|cv|配音|列表|名单|图鉴)(?:是谁|有哪些|有谁)?[呀啊吗呢吧？?！!]*$/iu;
+    const genericTokenRe =
+      /^(?:干员|角色|人物|成员|声优|配音|cv|列表|名单|图鉴|最新|最近|近期|新加入|新实装|新出|新干员|新角色|有哪些|有谁|是谁)$/iu;
+
+    if (q && (work || cv)) {
+      if (genericPhraseRe.test(q)) {
+        q = "";
+      } else {
+        const kept = q
+          .split(/\s+/)
+          .map((t) => t.trim())
+          .filter((t) => t && !genericTokenRe.test(t) && !genericPhraseRe.test(t));
+        q = kept.join(" ").trim();
+      }
+    }
+
+    return { query: q, work, cv };
+  }
+
   searchGraph(opts: GraphSearchOptions): MoegirlEntity[] {
     const cap = Math.max(1, Math.min(15, opts.limit ?? 4));
-    const q = (opts.query ?? "").trim();
-    const workFilter = (opts.work ?? "").trim();
-    const cvFilter = (opts.cv ?? "").trim();
+    const normalized = this.normalizeGraphSearchInput(
+      opts.query ?? "",
+      opts.work ?? "",
+      opts.cv ?? "",
+    );
+    const q = normalized.query;
+    const workFilter = normalized.work;
+    const cvFilter = normalized.cv;
     const attrs = Array.isArray(opts.attrs) ? opts.attrs.filter((a) => String(a ?? "").trim()) : [];
 
     if (attrs.length > 0) {
@@ -884,12 +993,21 @@ export class MoegirlStore {
 
     if (!q && (workFilter || cvFilter)) {
       if (workFilter && !cvFilter) {
-        const exactWork = this.getWorkByTitle(workFilter) ?? this.findWorkByNormalizedTitle(workFilter);
-        if (exactWork) return [exactWork];
+        const exactWork =
+          this.getWorkByTitle(workFilter) ?? this.findWorkByNormalizedTitle(workFilter);
+        const chars =
+          cap > 1
+            ? this.searchCharactersByWorkOrCv({ work: workFilter, limit: cap - 1 })
+            : [];
+        if (exactWork) return [exactWork, ...chars].slice(0, cap);
+        return this.searchCharactersByWorkOrCv({ work: workFilter, limit: cap });
       }
       if (cvFilter && !workFilter) {
         const exactCv = this.getCvByName(cvFilter);
-        if (exactCv) return [exactCv];
+        const chars =
+          cap > 1 ? this.searchCharactersByWorkOrCv({ cv: cvFilter, limit: cap - 1 }) : [];
+        if (exactCv) return [exactCv, ...chars].slice(0, cap);
+        return this.searchCharactersByWorkOrCv({ cv: cvFilter, limit: cap });
       }
       return this.searchCharactersByWorkOrCv({ work: workFilter, cv: cvFilter, limit: cap });
     }
@@ -938,9 +1056,10 @@ export class MoegirlStore {
                 OR lower(aliases) LIKE '%' || lower(?) || '%' ESCAPE '\\'
                 OR lower(works) LIKE '%' || lower(?) || '%' ESCAPE '\\'
                 OR lower(summary) LIKE '%' || lower(?) || '%' ESCAPE '\\'
+             ORDER BY rowid DESC
              LIMIT ?`,
           )
-          .all(escaped, escaped, escaped, escaped, cap) as Array<Record<string, unknown>>;
+          .all(escaped, escaped, escaped, escaped, cap * 2) as Array<Record<string, unknown>>;
         for (const r of uRows) pushEntity(normalizeCharacterRow(r, "user"));
       } catch {}
     }
@@ -992,7 +1111,7 @@ export class MoegirlStore {
              LIMIT 3`,
           )
           .all(escaped.toLowerCase()) as Array<Record<string, unknown>>;
-        for (const r of workRows) pushEntity(normalizeWorkRow(r));
+        for (const r of workRows) pushEntity(this.enrichWorkWithUserCharacters(normalizeWorkRow(r)));
 
         const cvRows = base
           .prepare(
@@ -1014,9 +1133,45 @@ export class MoegirlStore {
     cv?: string;
     limit: number;
   }): MoegirlCharacter[] {
-    const base = this.openBase();
+    if (opts.limit <= 0) return [];
     const muted = this.mutedSet();
-    if (!base) return [];
+    const out: MoegirlCharacter[] = [];
+    const seen = new Set<string>();
+
+    const over = this.openOverlay(false);
+    if (over) {
+      try {
+        const uClauses: string[] = [];
+        const uParams: Array<string | number> = [];
+        if (opts.work) {
+          uClauses.push(`lower(works) LIKE '%' || lower(?) || '%' ESCAPE '\\'`);
+          uParams.push(escapeLike(opts.work));
+        }
+        if (opts.cv) {
+          uClauses.push(`lower(cvs) LIKE '%' || lower(?) || '%' ESCAPE '\\'`);
+          uParams.push(escapeLike(opts.cv));
+        }
+        if (uClauses.length > 0) {
+          uParams.push(opts.limit + 5);
+          const uRows = over
+            .prepare(
+              `SELECT * FROM user_characters WHERE ${uClauses.join(" AND ")} ORDER BY rowid DESC LIMIT ?`,
+            )
+            .all(...uParams) as Array<Record<string, unknown>>;
+          for (const r of uRows) {
+            const c = normalizeCharacterRow(r, "user");
+            const key = c.title.toLowerCase();
+            if (!c.title || muted.has(key) || seen.has(key)) continue;
+            seen.add(key);
+            out.push(c);
+            if (out.length >= opts.limit) return out;
+          }
+        }
+      } catch {}
+    }
+
+    const base = this.openBase();
+    if (!base) return out;
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (opts.work) {
@@ -1027,7 +1182,7 @@ export class MoegirlStore {
       clauses.push(`lower(cvs) LIKE '%' || lower(?) || '%' ESCAPE '\\'`);
       params.push(escapeLike(opts.cv));
     }
-    if (clauses.length === 0) return [];
+    if (clauses.length === 0) return out;
     params.push(opts.limit + 5);
 
     try {
@@ -1036,16 +1191,17 @@ export class MoegirlStore {
           `SELECT * FROM characters WHERE ${clauses.join(" AND ")} ORDER BY bgm_score DESC LIMIT ?`,
         )
         .all(...params) as Array<Record<string, unknown>>;
-      const out: MoegirlCharacter[] = [];
       for (const r of rows) {
         const c = normalizeCharacterRow(r, "base");
-        if (!c.title || muted.has(c.title.toLowerCase())) continue;
+        const key = c.title.toLowerCase();
+        if (!c.title || muted.has(key) || seen.has(key)) continue;
+        seen.add(key);
         out.push(c);
         if (out.length >= opts.limit) break;
       }
       return out;
     } catch {
-      return [];
+      return out;
     }
   }
 
