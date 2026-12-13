@@ -928,15 +928,17 @@ export class MoegirlStore {
       }
     }
 
-    if (!work && q.includes(" ")) {
-      const firstSpace = q.indexOf(" ");
-      const head = q.slice(0, firstSpace).trim();
-      const rest = q.slice(firstSpace + 1).trim();
-      if ([...head].length >= 2 && rest) {
+    if (!work && /\s/.test(q)) {
+      const tokens = q.split(/\s+/).filter(Boolean);
+      for (let splitAt = tokens.length - 1; splitAt >= 1; splitAt--) {
+        const head = tokens.slice(0, splitAt).join(" ");
+        const rest = tokens.slice(splitAt).join(" ");
+        if ([...head].length < 2 || !rest) continue;
         const matchedWork = this.getWorkByTitle(head) ?? this.findWorkByNormalizedTitle(head);
         if (matchedWork) {
           work = matchedWork.title;
           q = rest;
+          break;
         }
       }
     }

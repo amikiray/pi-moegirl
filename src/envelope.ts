@@ -1,6 +1,9 @@
 const CHAT_HEADER_RE =
   /^\[(?:telegram|onebot(?:11|-v11)?|qq|napcat|discord|feishu|slack|matrix)(?:[:|][^\]]*)?\][ \t]*/i;
 
+const HEADER_CAPTURE_RE =
+  /^\[((?:telegram|onebot(?:11|-v11)?|qq|napcat|discord|feishu|slack|matrix))([:|][^\]]*)?\]/i;
+
 const FOLDED_CURRENT_RE =
   /\n\nCurrent (?:[A-Za-z0-9_-]+ )?message:[ \t]*\n?/gi;
 
@@ -19,6 +22,52 @@ function unescapeCqEntities(text: string): string {
     .replace(/&#93;/g, "]")
     .replace(/&#44;/g, ",")
     .replace(/&amp;/g, "&");
+}
+
+export function extractConversationScopeKey(prompt: string | undefined): string {
+  if (!prompt) return "local:default";
+  const m = HEADER_CAPTURE_RE.exec(prompt.trimStart());
+  if (!m) return "local:default";
+  const rawPlatform = m[1]!.toLowerCase();
+  const platform = /^(?:onebot|qq|napcat)/.test(rawPlatform) ? "onebot" : rawPlatform;
+  const rawAttr = (m[2] ?? "").slice(1);
+  if (!rawAttr) return `${platform}:default`;
+
+  if (platform === "onebot") {
+    let groupId = "";
+    let userId = "";
+    let chatType = "";
+    for (const part of rawAttr.split(/[|:;,]/)) {
+      const tok = part.trim();
+      if (!tok) continue;
+      const kv = /^([a-zA-Z_]+)=(.+)$/.exec(tok);
+      if (kv) {
+        const k = kv[1]!.toLowerCase();
+        const v = kv[2]!.trim();
+        if ((k === "type" || k === "chat" || k === "scene") && (v === "private" || v === "group")) {
+          chatType = v;
+        } else if (k === "group" || k === "group_id" || k === "gid") {
+          groupId = v;
+        } else if (k === "user" || k === "user_id" || k === "uid" || k === "qq" || k === "sender") {
+          userId = v;
+        }
+      } else if (tok === "private" || tok === "group") {
+        chatType = tok;
+      } else if (/^\d{4,}$/.test(tok)) {
+        if (chatType === "group" && !groupId) groupId = tok;
+        else if (!userId) userId = tok;
+      }
+    }
+    if (groupId) return `onebot:group:${groupId}`;
+    if (userId) return `onebot:private:${userId}`;
+    return "onebot:default";
+  }
+
+  const parts = rawAttr
+    .split("|")
+    .map((p) => p.trim())
+    .filter((p) => p && !/^from-thread:/i.test(p));
+  return parts.length > 0 ? `${platform}:${parts.join("|").toLowerCase()}` : `${platform}:default`;
 }
 
 export function cleanPromptForMoegirlScan(prompt: string | undefined): string {

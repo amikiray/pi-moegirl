@@ -7,6 +7,7 @@ export interface LiveAcgQueryOptions {
   limit?: number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 export interface LiveAcgItem {
@@ -19,6 +20,13 @@ export interface LiveAcgItem {
 
 const ENDFIELD_HOST = "https://endfield.hypergryph.com";
 const MOEGIRL_API = "https://zh.moegirl.org.cn/api.php";
+const DEFAULT_MAX_RESPONSE_BYTES = 1_500_000;
+const ALLOWED_LIVE_HOSTS = new Set([
+  "endfield.hypergryph.com",
+  "zh.moegirl.org.cn",
+  "wiki.biligame.com",
+]);
+
 const BWIKI_GAMES: Record<string, string> = {
   arknights: "arknights",
   明日方舟: "arknights",
@@ -41,6 +49,87 @@ const DEFAULT_HEADERS: Record<string, string> = {
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "Accept-Language": "zh-CN,zh;q=0.95",
 };
+
+export function isAllowedLiveAcgUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === "https:" && ALLOWED_LIVE_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+async function fetchTextSafe(
+  url: string,
+  fetchFn: typeof fetch,
+  timeoutMs: number,
+  maxBytes = DEFAULT_MAX_RESPONSE_BYTES,
+): Promise<string | null> {
+  if (!isAllowedLiveAcgUrl(url)) return null;
+
+  const res = await fetchFn(url, {
+    headers: DEFAULT_HEADERS,
+    redirect: "follow",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return null;
+  }
+
+  if (res.url && !isAllowedLiveAcgUrl(res.url)) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return null;
+  }
+
+  const contentLen = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    try {
+      await res.body?.cancel();
+    } catch {}
+    return null;
+  }
+
+  if (!res.body) {
+    const plain = await res.text();
+    return Buffer.byteLength(plain, "utf8") <= maxBytes ? plain : plain.slice(0, maxBytes);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  const chunks: string[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        const excess = totalBytes - maxBytes;
+        const allowedSlice = value.subarray(0, Math.max(0, value.byteLength - excess));
+        if (allowedSlice.byteLength > 0) {
+          chunks.push(decoder.decode(allowedSlice, { stream: false }));
+        }
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(decoder.decode(value, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+
+  return chunks.join("");
+}
 
 function stripHtmlToText(html: string): string {
   return html
@@ -81,7 +170,7 @@ export function extractEndfieldNoticesFromHtml(html: string): Array<{
       decodedChunks.push(JSON.parse(`"${m[1]}"`) as string);
     } catch {}
   }
-  const blob = decodedChunks.length > 0 ? decodedChunks.join("\n") : html;
+  const blob = decodedChunks.length > 0 ? decodedChunks.join("") : html;
 
   const seen = new Set<string>();
   const notices: Array<{ cid: string; tab: string; title: string; date: string; brief: string }> = [];
@@ -120,14 +209,16 @@ async function fetchEndfieldDetailSnippet(
   maxChars: number,
   fetchFn: typeof fetch,
   timeoutMs: number,
+  maxBytes: number,
 ): Promise<string> {
   try {
-    const detailRes = await fetchFn(`${ENDFIELD_HOST}/news/${encodeURIComponent(cid)}`, {
-      headers: DEFAULT_HEADERS,
-      signal: AbortSignal.timeout(Math.min(4000, timeoutMs)),
-    });
-    if (!detailRes.ok) return "";
-    const detailHtml = await detailRes.text();
+    const detailHtml = await fetchTextSafe(
+      `${ENDFIELD_HOST}/news/${encodeURIComponent(cid)}`,
+      fetchFn,
+      Math.min(4000, timeoutMs),
+      maxBytes,
+    );
+    if (!detailHtml) return "";
     const plain = stripHtmlToText(detailHtml);
     const markerIdx = plain.indexOf(title);
     const bodySlice = markerIdx !== -1 ? plain.slice(markerIdx) : plain;
@@ -142,13 +233,10 @@ async function queryEndfieldOfficialNews(
   limit: number,
   fetchFn: typeof fetch,
   timeoutMs: number,
+  maxBytes: number,
 ): Promise<LiveAcgItem[]> {
-  const res = await fetchFn(`${ENDFIELD_HOST}/news`, {
-    headers: DEFAULT_HEADERS,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) return [];
-  const html = await res.text();
+  const html = await fetchTextSafe(`${ENDFIELD_HOST}/news`, fetchFn, timeoutMs, maxBytes);
+  if (!html) return [];
   const notices = extractEndfieldNoticesFromHtml(html);
   if (notices.length === 0) return [];
 
@@ -175,7 +263,9 @@ async function queryEndfieldOfficialNews(
 
   const detailSnippets = await Promise.all(
     top.map((n, idx) =>
-      idx < 2 ? fetchEndfieldDetailSnippet(n.cid, n.title, idx === 0 ? 1500 : 900, fetchFn, timeoutMs) : Promise.resolve(""),
+      idx < 2
+        ? fetchEndfieldDetailSnippet(n.cid, n.title, idx === 0 ? 1500 : 900, fetchFn, timeoutMs, maxBytes)
+        : Promise.resolve(""),
     ),
   );
 
@@ -213,6 +303,7 @@ async function queryMediaWikiApi(
   limit: number,
   fetchFn: typeof fetch,
   timeoutMs: number,
+  maxBytes: number,
 ): Promise<LiveAcgItem[]> {
   const searchParams = new URLSearchParams({
     action: "query",
@@ -223,14 +314,21 @@ async function queryMediaWikiApi(
     utf8: "1",
   });
 
-  const searchRes = await fetchFn(`${apiBase}?${searchParams.toString()}`, {
-    headers: DEFAULT_HEADERS,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!searchRes.ok) return [];
-  const searchJson = (await searchRes.json()) as {
+  const searchRaw = await fetchTextSafe(
+    `${apiBase}?${searchParams.toString()}`,
+    fetchFn,
+    timeoutMs,
+    maxBytes,
+  );
+  if (!searchRaw) return [];
+  let searchJson: {
     query?: { search?: Array<{ title?: string; snippet?: string; timestamp?: string }> };
   };
+  try {
+    searchJson = JSON.parse(searchRaw);
+  } catch {
+    return [];
+  }
   const hits = searchJson.query?.search ?? [];
   if (hits.length === 0) return [];
 
@@ -252,12 +350,14 @@ async function queryMediaWikiApi(
         format: "json",
         utf8: "1",
       });
-      const extRes = await fetchFn(`${apiBase}?${extParams.toString()}`, {
-        headers: DEFAULT_HEADERS,
-        signal: AbortSignal.timeout(Math.min(4000, timeoutMs)),
-      });
-      if (extRes.ok) {
-        const extJson = (await extRes.json()) as {
+      const extRaw = await fetchTextSafe(
+        `${apiBase}?${extParams.toString()}`,
+        fetchFn,
+        Math.min(4000, timeoutMs),
+        maxBytes,
+      );
+      if (extRaw) {
+        const extJson = JSON.parse(extRaw) as {
           query?: { pages?: Record<string, { title?: string; extract?: string }> };
         };
         for (const page of Object.values(extJson.query?.pages ?? {})) {
@@ -288,12 +388,13 @@ export async function fetchAcgLive(opts: LiveAcgQueryOptions): Promise<LiveAcgIt
   const limit = Math.max(1, Math.min(6, opts.limit ?? 3));
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
   const timeoutMs = opts.timeoutMs ?? 6500;
+  const maxBytes = opts.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const source: LiveAcgSource = opts.source ?? "auto";
 
   const tasks: Array<Promise<LiveAcgItem[]>> = [];
 
   if (source === "endfield_news" || (source === "auto" && ENDFIELD_HINT_RE.test(q))) {
-    tasks.push(queryEndfieldOfficialNews(q, limit, fetchFn, timeoutMs).catch(() => []));
+    tasks.push(queryEndfieldOfficialNews(q, limit, fetchFn, timeoutMs, maxBytes).catch(() => []));
   }
 
   if (source === "bwiki" || (source === "auto" && opts.bwikiGame)) {
@@ -307,6 +408,7 @@ export async function fetchAcgLive(opts: LiveAcgQueryOptions): Promise<LiveAcgIt
         limit,
         fetchFn,
         timeoutMs,
+        maxBytes,
       ).catch(() => []),
     );
   }
@@ -321,6 +423,7 @@ export async function fetchAcgLive(opts: LiveAcgQueryOptions): Promise<LiveAcgIt
         limit,
         fetchFn,
         timeoutMs,
+        maxBytes,
       ).catch(() => []),
     );
   }

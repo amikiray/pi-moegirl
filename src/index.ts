@@ -9,7 +9,7 @@ import {
   saveMoegirlConfig,
   type MoegirlConfig,
 } from "./config.ts";
-import { cleanPromptForMoegirlScan } from "./envelope.ts";
+import { cleanPromptForMoegirlScan, extractConversationScopeKey } from "./envelope.ts";
 import {
   extractEndfieldNoticesFromHtml,
   fetchAcgLive,
@@ -25,19 +25,60 @@ import {
   stripMoegirlSection,
 } from "./prompt.ts";
 import { objectSchema, optionalIntProp, stringArrayProp, stringProp } from "./schema.ts";
-import { MoegirlStore } from "./store.ts";
+import { MoegirlStore, type MoegirlEntity } from "./store.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = join(HERE, "..");
 const BUILD_SCRIPT = join(PKG_ROOT, "scripts", "build-moegirl-db.mjs");
 const CARRYOVER_TTL_MS = 10 * 60 * 1000;
+const BANTER_COOLDOWN_TURNS = 2;
+const MAX_ACTIVE_CONVERSATIONS = 64;
+
 const ANAPHORIC_FOLLOWUP_RE =
   /(?:她|他|这角色|那角色|这个角色|那个角色|这人|那人|这位|那位|这游戏|那游戏|这部番|那部番|声优|cv|配音|谁配|哪部番|什么游戏|叫什么|外号|萌点)/iu;
+const ACG_EXPLAIN_FOLLOWUP_RE =
+  /[？?]|(?:是谁|什么|啥|哪|谁配|声优|cv|配音|怎么|为什么)/iu;
 
 function isAnaphoricAcgFollowup(cleaned: string): boolean {
   const len = [...cleaned].length;
   if (len === 0 || len > 18) return false;
   return ANAPHORIC_FOLLOWUP_RE.test(cleaned);
+}
+
+interface MoegirlConvState {
+  stickyEntities: MoegirlEntity[];
+  stickyAt: number;
+  cooldowns: Map<string, number>;
+}
+
+function getConvState(map: Map<string, MoegirlConvState>, key: string): MoegirlConvState {
+  const hit = map.get(key);
+  if (hit) {
+    map.delete(key);
+    map.set(key, hit);
+    return hit;
+  }
+  if (map.size >= MAX_ACTIVE_CONVERSATIONS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  const fresh: MoegirlConvState = { stickyEntities: [], stickyAt: 0, cooldowns: new Map() };
+  map.set(key, fresh);
+  return fresh;
+}
+
+function tickCooldownMap(cooldowns: Map<string, number>): Set<string> {
+  const active = new Set<string>();
+  for (const [k, v] of cooldowns) {
+    if (v > 0) {
+      active.add(k);
+      if (v - 1 <= 0) cooldowns.delete(k);
+      else cooldowns.set(k, v - 1);
+    } else {
+      cooldowns.delete(k);
+    }
+  }
+  return active;
 }
 
 export interface MoegirlExtensionOptions {
@@ -58,22 +99,7 @@ export default function moegirlExtension(
   });
   let matcher: MoegirlAhoCorasick | null = null;
   let syncRunning = false;
-  let previousMatch: { match: MoegirlTurnMatch; at: number } | null = null;
-  const banterCooldowns = new Map<string, number>();
-
-  const tickCooldowns = (): Set<string> => {
-    const active = new Set<string>();
-    for (const [k, v] of banterCooldowns) {
-      if (v > 0) {
-        active.add(k);
-        if (v - 1 <= 0) banterCooldowns.delete(k);
-        else banterCooldowns.set(k, v - 1);
-      } else {
-        banterCooldowns.delete(k);
-      }
-    }
-    return active;
-  };
+  const convStates = new Map<string, MoegirlConvState>();
 
   const ensureConfigLoaded = async (): Promise<void> => {
     if (configLoaded) return;
@@ -90,7 +116,7 @@ export default function moegirlExtension(
   };
 
   const rebuildMatcher = (): MoegirlAhoCorasick => {
-    banterCooldowns.clear();
+    convStates.clear();
     matcher = new MoegirlAhoCorasick(store.listOrganicPatterns());
     return matcher;
   };
@@ -302,8 +328,7 @@ export default function moegirlExtension(
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    previousMatch = null;
-    banterCooldowns.clear();
+    convStates.clear();
     store.setAgentDir(extOptions?.agentDir);
     config = await loadMoegirlConfig(extOptions?.agentDir);
     configLoaded = true;
@@ -312,8 +337,7 @@ export default function moegirlExtension(
   });
 
   pi.on("session_shutdown", async () => {
-    previousMatch = null;
-    banterCooldowns.clear();
+    convStates.clear();
     store.close();
     matcher = null;
   });
@@ -341,8 +365,7 @@ export default function moegirlExtension(
     };
 
     if (!config.enabled || !config.autoPrefetch) {
-      previousMatch = null;
-      banterCooldowns.clear();
+      convStates.clear();
       return clearInjected();
     }
 
@@ -355,8 +378,11 @@ export default function moegirlExtension(
       return clearInjected();
     }
 
-    const cooledEntityKeys = tickCooldowns();
-    let match = analyzeMoegirlTurn({
+    const convKey = extractConversationScopeKey(rawPrompt);
+    const conv = getConvState(convStates, convKey);
+    const cooledEntityKeys = tickCooldownMap(conv.cooldowns);
+
+    let match: MoegirlTurnMatch = analyzeMoegirlTurn({
       cleanedText: cleaned,
       store,
       matcher: ensureMatcher(),
@@ -370,26 +396,27 @@ export default function moegirlExtension(
             ent.entityType === "cv" || ent.entityType === "moe_attr" ? ent.name : ent.title;
           const key = `${ent.entityType}:${label.toLowerCase()}`;
           if (!cooledEntityKeys.has(key)) {
-            banterCooldowns.set(key, 2);
+            conv.cooldowns.set(key, BANTER_COOLDOWN_TURNS);
           }
         }
       }
-      previousMatch = { match, at: Date.now() };
+      conv.stickyEntities = match.entities;
+      conv.stickyAt = Date.now();
     } else if (
-      previousMatch &&
-      Date.now() - previousMatch.at <= CARRYOVER_TTL_MS &&
+      conv.stickyEntities.length > 0 &&
+      Date.now() - conv.stickyAt <= CARRYOVER_TTL_MS &&
       isAnaphoricAcgFollowup(cleaned)
     ) {
-      const carriedEntities =
-        previousMatch.match.kind !== "none" ? previousMatch.match.entities : [];
-      match = {
-        kind: "explain",
-        query: cleaned,
-        entities: carriedEntities,
-      };
-      previousMatch = null;
+      const carried = conv.stickyEntities;
+      conv.stickyEntities = [];
+      conv.stickyAt = 0;
+      match = ACG_EXPLAIN_FOLLOWUP_RE.test(cleaned)
+        ? { kind: "explain", query: cleaned, entities: carried }
+        : { kind: "banter", entities: carried };
     } else {
-      previousMatch = null;
+      conv.stickyEntities = [];
+      conv.stickyAt = 0;
+      return clearInjected();
     }
 
     const section = buildMoegirlContextSection(match, { cooledEntityKeys });
@@ -616,6 +643,7 @@ export {
   analyzeMoegirlTurn,
   buildMoegirlContextSection,
   cleanPromptForMoegirlScan,
+  extractConversationScopeKey,
   extractEndfieldNoticesFromHtml,
   fetchAcgLive,
   formatLiveAcgResults,

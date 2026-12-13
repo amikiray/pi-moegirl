@@ -152,6 +152,17 @@ describe("pi-moegirl 45,998-character graph lookup, Aho-Corasick precision & zer
       });
       assert.ok(prefixOnlyHits.some((e) => e.entityType === "character" && e.title === "小刻"));
 
+      const multiWordWorkHits = store.searchGraph({
+        query: "BanG Dream! 角色",
+        limit: 4,
+      });
+      assert.ok(multiWordWorkHits.length >= 2);
+      assert.equal(multiWordWorkHits[0]?.entityType, "work");
+      assert.equal(
+        multiWordWorkHits[0]?.entityType === "work" ? multiWordWorkHits[0].title : "",
+        "BanG Dream!",
+      );
+
       const matcher = new MoegirlAhoCorasick(store.listOrganicPatterns());
 
       const whoNickname = analyzeMoegirlTurn({
@@ -417,6 +428,69 @@ describe("pi-moegirl extension hooks, scanDepth=2 carryover, fetch_acg_live, and
 
       await emit("before_agent_start", turnMuted);
       assert.match(turnMuted.systemPromptOptions.sections.moegirl_wiki, /近期已激活设定冷却中/);
+
+      const groupA = {
+        prompt: "[onebot|group=111001|user=1001] 客服小祥",
+        systemPrompt: "You are Pi.",
+        systemPromptOptions: { sections: {} },
+      };
+      await emit("before_agent_start", groupA);
+      assert.match(groupA.systemPromptOptions.sections.moegirl_wiki, /丰川祥子/);
+
+      const groupB = {
+        prompt: "[onebot|group=222002|user=2002] 她的声优是谁？",
+        systemPrompt: "You are Pi.",
+        systemPromptOptions: { sections: {} },
+      };
+      await emit("before_agent_start", groupB);
+      assert.equal(groupB.systemPromptOptions.sections.moegirl_wiki, undefined);
+
+      const groupACasualFollowup = {
+        prompt: "[onebot|group=111001|user=1001] 她外号还挺多",
+        systemPrompt: "You are Pi.",
+        systemPromptOptions: { sections: {} },
+      };
+      await emit("before_agent_start", groupACasualFollowup);
+      assert.match(
+        groupACasualFollowup.systemPromptOptions.sections.moegirl_wiki,
+        /\[ACG & Moegirl Comprehension Context\]/,
+      );
+      assert.ok(!groupACasualFollowup.systemPromptOptions.sections.moegirl_wiki.includes("设定档案："));
+
+      const rawJsonNotice =
+        '1a:[{"cid":"8536","tab":"notices","sticky":true,"title":"跨分片公告测试","author":"终末地","displayTime":1795492800,"cover":"","extraCover":"","brief":"跨分片拼接成功"}]';
+      const half = Math.floor(rawJsonNotice.length / 2);
+      const splitRscHtml =
+        `<script>self.__next_f.push([1,${JSON.stringify(rawJsonNotice.slice(0, half))}])</script>` +
+        `<script>self.__next_f.push([1,${JSON.stringify(rawJsonNotice.slice(half))}])</script>`;
+      const splitParsed = extractEndfieldNoticesFromHtml(splitRscHtml);
+      assert.equal(splitParsed.length, 1);
+      assert.equal(splitParsed[0]?.title, "跨分片公告测试");
+
+      const redirectBlockedFetch = async () => {
+        const r = new Response(mockNewsHtml, { status: 200 });
+        Object.defineProperty(r, "url", { value: SAMPLE_URL });
+        return r;
+      };
+      const blockedHandlers = new Map();
+      const blockedTools = new Map();
+      moegirlExtension(
+        {
+          on(ev, h) {
+            if (!blockedHandlers.has(ev)) blockedHandlers.set(ev, []);
+            blockedHandlers.get(ev).push(h);
+          },
+          registerCommand() {},
+          registerTool(def) {
+            blockedTools.set(def.name, def);
+          },
+        },
+        { agentDir, fetchImpl: redirectBlockedFetch },
+      );
+      const blockedRes = await blockedTools.get("fetch_acg_live").execute("redir-1", {
+        query: "明日方舟：终末地 最新干员",
+      });
+      assert.equal(blockedRes.details.count, 0);
 
       const breakout = buildMoegirlContextSection({
         kind: "explain",
