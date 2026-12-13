@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import moegirlExtension, { resolveEffectiveMoegirlConfig } from "../src/index.ts";
+import moegirlExtension, {
+  resolveEffectiveMoegirlConfig,
+  saveMoegirlConfig,
+} from "../src/index.ts";
 
 describe("pi-moegirl statSync hot-reload, hierarchical scopes, and module registry", () => {
   it("layers wildcard and exact scopes, hot-reloads moegirl.json, and resets scope state via __piStyleModules__", async () => {
@@ -49,6 +52,8 @@ describe("pi-moegirl statSync hot-reload, hierarchical scopes, and module regist
 
       const reg = globalThis.__piStyleModules__;
       assert.ok(reg?.has("moegirl"));
+      assert.equal(reg.get("moegirl").agentDir, agentDir);
+      assert.equal(reg.get(`moegirl@${agentDir}`), reg.get("moegirl"));
 
       const t1 = {
         prompt: "[onebot|group=777001|user=1001] 客服小祥",
@@ -57,6 +62,7 @@ describe("pi-moegirl statSync hot-reload, hierarchical scopes, and module regist
       };
       await emit("before_agent_start", t1);
       assert.match(t1.systemPromptOptions.sections.moegirl_wiki, /丰川祥子/);
+      assert.equal(reg.get("moegirl").getState().lastScopeKey, "onebot:group:777001");
 
       reg.get("moegirl").resetScope("onebot:group:*");
       const followupAfterReset = {
@@ -66,6 +72,29 @@ describe("pi-moegirl statSync hot-reload, hierarchical scopes, and module regist
       };
       await emit("before_agent_start", followupAfterReset);
       assert.equal(followupAfterReset.systemPromptOptions.sections.moegirl_wiki, undefined);
+
+      await saveMoegirlConfig(
+        {
+          enabled: true,
+          autoPrefetch: true,
+          maxInject: 5,
+          scopes: {
+            "onebot:group:*": { enabled: false },
+          },
+        },
+        agentDir,
+      );
+      assert.equal(reg.get("moegirl").getState().config.maxInject, 5);
+
+      writeFileSync(join(agentDir, "moegirl.json"), '{ "enabled": false, }\n', "utf8");
+      const preserved = reg.get("moegirl").getState();
+      assert.equal(preserved.config.maxInject, 5);
+      assert.ok(preserved.parseError);
+      await assert.rejects(
+        () => reg.get("moegirl").patchConfig({ maxInject: 3 }),
+        /Malformed JSON/,
+      );
+      assert.equal(readFileSync(join(agentDir, "moegirl.json"), "utf8"), '{ "enabled": false, }\n');
 
       writeFileSync(
         join(agentDir, "moegirl.json"),

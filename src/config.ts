@@ -33,10 +33,63 @@ export const DEFAULT_MOEGIRL_CONFIG: MoegirlConfig = {
 interface CachedMoegirlConfigFile {
   mtimeMs: number;
   size: number;
+  revision: number;
   config: MoegirlConfig;
+  parseError?: string;
 }
 
 const configCache = new Map<string, CachedMoegirlConfigFile>();
+const fileWriteQueues = new Map<string, Promise<unknown>>();
+let revisionSeq = 0;
+
+export function isEnoentError(err: unknown): boolean {
+  return (
+    !!err &&
+    typeof err === "object" &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+export async function withFileWriteLock<T>(
+  filePath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = fileWriteQueues.get(filePath) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  fileWriteQueues.set(filePath, next);
+  try {
+    return await next;
+  } finally {
+    if (fileWriteQueues.get(filePath) === next) {
+      fileWriteQueues.delete(filePath);
+    }
+  }
+}
+
+export async function readStrictJsonObjectOrAbsent(
+  filePath: string,
+): Promise<Record<string, unknown> | undefined> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if (isEnoentError(err)) return undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Unable to read "${filePath}": ${msg}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Malformed JSON in "${filePath}": ${msg}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Expected JSON object at root of "${filePath}".`);
+  }
+  return parsed as Record<string, unknown>;
+}
 
 export function resolveAgentDir(agentDir?: string): string {
   return agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
@@ -56,7 +109,7 @@ function normalizeScopeOverride(raw: unknown): MoegirlScopeOverride | null {
   const out: MoegirlScopeOverride = {};
   if (typeof obj.enabled === "boolean") out.enabled = obj.enabled;
   if (typeof obj.autoPrefetch === "boolean") out.autoPrefetch = obj.autoPrefetch;
-  if (obj.maxInject !== undefined) {
+  if (obj.maxInject !== undefined && obj.maxInject !== null && typeof obj.maxInject !== "boolean") {
     const n = Number(obj.maxInject);
     if (Number.isFinite(n)) out.maxInject = Math.max(1, Math.min(5, Math.round(n)));
   }
@@ -101,7 +154,8 @@ export function normalizeMoegirlConfig(
     typeof raw.autoPrefetch === "boolean"
       ? raw.autoPrefetch
       : DEFAULT_MOEGIRL_CONFIG.autoPrefetch;
-  const maxRaw = Number(raw.maxInject);
+  const maxRaw =
+    raw.maxInject !== null && typeof raw.maxInject !== "boolean" ? Number(raw.maxInject) : NaN;
   const maxInject = Number.isFinite(maxRaw)
     ? Math.max(1, Math.min(5, Math.round(maxRaw)))
     : DEFAULT_MOEGIRL_CONFIG.maxInject;
@@ -160,67 +214,161 @@ export function resolveEffectiveMoegirlConfig(
   };
 }
 
-export function loadMoegirlConfigSync(agentDir?: string): {
+export function loadMoegirlConfigSync(
+  agentDir?: string,
+  lastSeenRevision?: number,
+): {
   config: MoegirlConfig;
   changed: boolean;
+  revision: number;
+  parseError?: string;
 } {
   const path = configPath(agentDir);
   const hit = configCache.get(path);
+
+  let st: { mtimeMs: number; size: number };
   try {
-    const st = statSync(path);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      return { config: cloneMoegirlConfig(hit.config), changed: false };
+    const rawStat = statSync(path);
+    st = { mtimeMs: rawStat.mtimeMs, size: rawStat.size };
+  } catch (err) {
+    if (isEnoentError(err)) {
+      if (hit && hit.mtimeMs === -1 && hit.size === -1) {
+        const changed =
+          lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+        return { config: cloneMoegirlConfig(hit.config), changed, revision: hit.revision };
+      }
+      const fallback = { ...DEFAULT_MOEGIRL_CONFIG };
+      const revision = ++revisionSeq;
+      configCache.set(path, { mtimeMs: -1, size: -1, revision, config: fallback });
+      const changed =
+        lastSeenRevision !== undefined ? revision !== lastSeenRevision : hit !== undefined;
+      return { config: cloneMoegirlConfig(fallback), changed, revision };
     }
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (hit) {
+      const changed =
+        lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+      return {
+        config: cloneMoegirlConfig(hit.config),
+        changed,
+        revision: hit.revision,
+        parseError: errMsg,
+      };
+    }
+    const safeFallback = { ...DEFAULT_MOEGIRL_CONFIG, enabled: false };
+    const revision = ++revisionSeq;
+    configCache.set(path, {
+      mtimeMs: -2,
+      size: -2,
+      revision,
+      config: safeFallback,
+      parseError: errMsg,
+    });
+    return {
+      config: cloneMoegirlConfig(safeFallback),
+      changed: true,
+      revision,
+      parseError: errMsg,
+    };
+  }
+
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    const changed =
+      lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+    return {
+      config: cloneMoegirlConfig(hit.config),
+      changed,
+      revision: hit.revision,
+      ...(hit.parseError ? { parseError: hit.parseError } : {}),
+    };
+  }
+
+  try {
     const text = readFileSync(path, "utf8");
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    const config = normalizeMoegirlConfig(parsed);
-    configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, config });
-    return { config: cloneMoegirlConfig(config), changed: true };
-  } catch {
-    if (hit && hit.mtimeMs === -1 && hit.size === -1) {
-      return { config: cloneMoegirlConfig(hit.config), changed: false };
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new SyntaxError("Config root must be a JSON object");
     }
-    const fallback = { ...DEFAULT_MOEGIRL_CONFIG };
-    configCache.set(path, { mtimeMs: -1, size: -1, config: fallback });
-    return { config: cloneMoegirlConfig(fallback), changed: hit !== undefined };
+    const config = normalizeMoegirlConfig(parsed as Record<string, unknown>);
+    const revision = ++revisionSeq;
+    configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, revision, config });
+    return { config: cloneMoegirlConfig(config), changed: true, revision };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (hit) {
+      configCache.set(path, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        revision: hit.revision,
+        config: hit.config,
+        parseError: errMsg,
+      });
+      const changed =
+        lastSeenRevision !== undefined ? hit.revision !== lastSeenRevision : false;
+      return {
+        config: cloneMoegirlConfig(hit.config),
+        changed,
+        revision: hit.revision,
+        parseError: errMsg,
+      };
+    }
+    const safeFallback = { ...DEFAULT_MOEGIRL_CONFIG, enabled: false };
+    const revision = ++revisionSeq;
+    configCache.set(path, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      revision,
+      config: safeFallback,
+      parseError: errMsg,
+    });
+    return {
+      config: cloneMoegirlConfig(safeFallback),
+      changed: true,
+      revision,
+      parseError: errMsg,
+    };
   }
 }
 
 export async function loadMoegirlConfig(agentDir?: string): Promise<MoegirlConfig> {
-  try {
-    const path = configPath(agentDir);
-    const text = await readFile(path, "utf8");
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    const config = normalizeMoegirlConfig(parsed);
-    try {
-      const st = statSync(path);
-      configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, config });
-    } catch {}
-    return cloneMoegirlConfig(config);
-  } catch {
-    return { ...DEFAULT_MOEGIRL_CONFIG };
-  }
+  return loadMoegirlConfigSync(agentDir).config;
 }
 
-export async function saveMoegirlConfig(
+export async function saveMoegirlConfigUnlocked(
   config: MoegirlConfig,
   agentDir?: string,
-): Promise<void> {
+): Promise<number> {
   const path = configPath(agentDir);
+  await readStrictJsonObjectOrAbsent(path);
   await mkdir(dirname(path), { recursive: true });
   const normalized = normalizeMoegirlConfig(config as unknown as Record<string, unknown>);
   const tmpPath = `${path}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
     await writeFile(tmpPath, JSON.stringify(normalized, null, "\t") + "\n", "utf8");
     await rename(tmpPath, path);
+    const revision = ++revisionSeq;
     try {
       const st = statSync(path);
-      configCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, config: normalized });
+      configCache.set(path, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        revision,
+        config: normalized,
+      });
     } catch {
       configCache.delete(path);
     }
+    return revision;
   } catch (err) {
     await unlink(tmpPath).catch(() => {});
     throw err;
   }
+}
+
+export async function saveMoegirlConfig(
+  config: MoegirlConfig,
+  agentDir?: string,
+): Promise<number> {
+  const path = configPath(agentDir);
+  return withFileWriteLock(path, () => saveMoegirlConfigUnlocked(config, agentDir));
 }
