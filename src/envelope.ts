@@ -1,8 +1,8 @@
 const CHAT_HEADER_RE =
-  /^\[(?:telegram|onebot(?:11|-v11)?|qq|napcat|web|discord|feishu|slack|matrix)(?:[:|][^\]]*)?\][ \t]*/i;
+  /^\[(?:telegram|onebot(?:11|-v11)?|qq|napcat|wechat|wx|web|discord|feishu|slack|matrix)(?:[:|][^\]]*)?\][ \t]*/i;
 
 const HEADER_CAPTURE_RE =
-  /^\[((?:telegram|onebot(?:11|-v11)?|qq|napcat|web|discord|feishu|slack|matrix))([:|][^\]]*)?\]/i;
+  /^\[((?:telegram|onebot(?:11|-v11)?|qq|napcat|wechat|wx|web|discord|feishu|slack|matrix))([:|][^\]]*)?\]/i;
 
 const FOLDED_CURRENT_RE =
   /\n\nCurrent (?:[A-Za-z0-9_-]+ )?message:[ \t]*\n?/gi;
@@ -25,12 +25,52 @@ function unescapeCqEntities(text: string): string {
     .replace(/&amp;/g, "&");
 }
 
-function sanitizeWebToken(raw: string): string {
+function sanitizeScopeToken(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
     .replace(/[\s:|;,]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+function extractWeChatScopeKey(rawAttr: string, fullTrimmed: string): string {
+  let chatType: "private" | "group" = GROUP_OR_GUEST_TRAILER_RE.test(fullTrimmed)
+    ? "group"
+    : "private";
+  let alias = "";
+
+  for (const part of rawAttr.split(/[|:;,]/)) {
+    const token = part.trim();
+    if (!token || /^from-thread:/i.test(token)) continue;
+    const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
+    if (kv) {
+      const k = kv[1]!.toLowerCase();
+      const v = sanitizeScopeToken(kv[2]!);
+      if (!v) continue;
+      if (k === "group" || k === "room" || k === "gid") {
+        chatType = "group";
+        if (v !== "true" && v !== "1") alias = v;
+      } else if (k === "chat" || k === "target" || k === "alias" || k === "user" || k === "id") {
+        if (v === "group") chatType = "group";
+        else alias = v;
+      } else if (k === "type" || k === "kind" || k === "scene" || k === "mode") {
+        if (v === "group" || v === "public") chatType = "group";
+        else if (v === "private") chatType = "private";
+      }
+      continue;
+    }
+
+    const low = sanitizeScopeToken(token);
+    if (!low) continue;
+    if (low === "group" || low === "public") chatType = "group";
+    else if (low === "private") chatType = "private";
+    else if (low !== "owner" && low !== "guest" && !alias) alias = low;
+  }
+
+  if (chatType === "group") {
+    return `wechat:group:${alias || "public"}`;
+  }
+  return alias ? `wechat:private:${alias}` : "wechat:default";
 }
 
 function extractWebScopeKey(rawAttr: string, fullTrimmed: string): string {
@@ -45,7 +85,7 @@ function extractWebScopeKey(rawAttr: string, fullTrimmed: string): string {
     const kv = /^([a-zA-Z_]+)=(.+)$/.exec(token);
     if (kv) {
       const k = kv[1]!.toLowerCase();
-      const v = sanitizeWebToken(kv[2]!);
+      const v = sanitizeScopeToken(kv[2]!);
       if (!v) continue;
       if (k === "thread" || k === "id" || k === "session" || k === "chat") {
         if (v === "group" || v === "public") isGroup = true;
@@ -67,7 +107,7 @@ function extractWebScopeKey(rawAttr: string, fullTrimmed: string): string {
       continue;
     }
 
-    const low = sanitizeWebToken(token);
+    const low = sanitizeScopeToken(token);
     if (!low) continue;
     if (low === "group" || low === "public") {
       isGroup = true;
@@ -96,11 +136,18 @@ export function extractConversationScopeKey(prompt: string | undefined): string 
   const m = HEADER_CAPTURE_RE.exec(trimmed);
   if (!m) return "local:default";
   const rawPlatform = m[1]!.toLowerCase();
-  const platform = /^(?:onebot|qq|napcat)/.test(rawPlatform) ? "onebot" : rawPlatform;
+  const platform = /^(?:onebot|qq|napcat)/.test(rawPlatform)
+    ? "onebot"
+    : rawPlatform === "wx"
+      ? "wechat"
+      : rawPlatform;
   const rawAttr = (m[2] ?? "").slice(1);
 
   if (platform === "web") {
     return extractWebScopeKey(rawAttr, trimmed);
+  }
+  if (platform === "wechat") {
+    return extractWeChatScopeKey(rawAttr, trimmed);
   }
 
   if (!rawAttr) return `${platform}:default`;
@@ -145,6 +192,8 @@ export function extractConversationScopeKey(prompt: string | undefined): string 
 export function cleanPromptForMoegirlScan(prompt: string | undefined): string {
   if (!prompt) return "";
   let body = prompt.replace(/\r\n/g, "\n").trimStart();
+  const isWeChatGroup =
+    /^\[(?:wechat|wx)(?:[:|][^\]]*\bgroup\b[^\]]*)\]/i.test(body);
 
   const hadHeader = CHAT_HEADER_RE.test(body);
   if (hadHeader) {
@@ -168,6 +217,10 @@ export function cleanPromptForMoegirlScan(prompt: string | undefined): string {
         return "";
       }
       body = head;
+    }
+
+    if (isWeChatGroup) {
+      body = body.replace(/^[^:\n]{1,48}:\s+/, "");
     }
   }
 

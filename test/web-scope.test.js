@@ -23,6 +23,19 @@ describe("pi-moegirl [web|...] envelope, scope alignment & cross-process SQLite 
       "[web|thread=alpha] Prior Web thread context:\nUser: 旧角色\n\nCurrent Web message:\n新消息\n\n[time] 2026-12-13 21:00:00 Asia/Hong_Kong",
     );
     assert.equal(cleaned, "新消息");
+
+    assert.equal(
+      extractConversationScopeKey("[wechat|group=acg_group|type=group|owner=0] 你好"),
+      "wechat:group:acg_group",
+    );
+    assert.equal(
+      extractConversationScopeKey("[wx|filehelper] 你好"),
+      "wechat:private:filehelper",
+    );
+    const wxGroupCleaned = cleanPromptForMoegirlScan(
+      "[wechat|group=acg_group|type=group|sender=bob|owner=0]\nRecent group context:\n- A: 旧角色\n\nCurrent WeChat message:\n佩丽卡推: 今天看什么番\n\n[time] 2026-12-14 21:00 Asia/Shanghai",
+    );
+    assert.equal(wxGroupCleaned, "今天看什么番");
   });
 
   it("hot-reloads AC matcher when an external connection mutates moegirl-user.db", async () => {
